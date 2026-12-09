@@ -7,10 +7,8 @@ import {
   formatFullName,
   getPastSessionsOrdered,
   getUpcomingSessionsOrdered,
-  GpsKalmanInterpolator,
   isAnonymousTrackerUserId,
   isSessionEnded,
-  KALMAN_INTERPOLATION_TARGET_HZ,
   MAX_LIVE_POSITION_USERS,
   parseAnonymousTrackerId,
   selectPrioritizedLiveParticipants,
@@ -137,7 +135,6 @@ function toSession(doc: SessionDocument, publicWebUrl: string): TrackingSession 
 }
 
 export class TrackingService {
-  private readonly standaloneWatchKalman = new Map<string, GpsKalmanInterpolator>();
   private readonly batcher: TelemetryWriteBatcher;
 
   constructor(
@@ -158,51 +155,6 @@ export class TrackingService {
 
   getBatcherStats(): TelemetryBatcherStats {
     return this.batcher.getStats();
-  }
-
-  /**
-   * Applies the 10 Hz IMU-fused Kalman interpolation filter to raw standalone
-   * watch uploads (Wear OS / Apple Watch) that have not already been Kalman-filtered
-   * on the watch or phone companion app.
-   */
-  private expandStandaloneWatchPayloads(
-    payloads: TelemetryIngestPayload[],
-    sessionKey: string,
-    userKey: string,
-  ): TelemetryIngestPayload[] {
-    const expanded: TelemetryIngestPayload[] = [];
-    for (const payload of payloads) {
-      const isWatch =
-        payload.sourceType === 'wear_os' || payload.sourceType === 'apple_watch';
-      const alreadyFiltered = payload.metadata?.kalmanFiltered === true;
-      if (!isWatch || alreadyFiltered) {
-        expanded.push(payload);
-        continue;
-      }
-
-      const streamKey = `${sessionKey}:${userKey}:${payload.deviceId}`;
-      let kf = this.standaloneWatchKalman.get(streamKey);
-      if (!kf) {
-        kf = new GpsKalmanInterpolator({
-          targetRateHz: KALMAN_INTERPOLATION_TARGET_HZ,
-        });
-        this.standaloneWatchKalman.set(streamKey, kf);
-      }
-      const interpolated = kf.processFix(payload, payload.imuSamples);
-      if (interpolated.length > 0) {
-        expanded.push(...interpolated);
-      }
-    }
-    return expanded;
-  }
-
-  private clearSessionKalmanFilters(sessionId: string): void {
-    const prefix = `${sessionId}:`;
-    for (const key of this.standaloneWatchKalman.keys()) {
-      if (key.startsWith(prefix)) {
-        this.standaloneWatchKalman.delete(key);
-      }
-    }
   }
 
   async createSession(
@@ -381,7 +333,6 @@ export class TrackingService {
           },
         },
       );
-      this.clearSessionKalmanFilters(doc._id.toHexString());
       stoppedSessions.push(
         toSession(
           { ...doc, status: 'finished', endedAt: endTime, updatedAt: now },
@@ -416,7 +367,6 @@ export class TrackingService {
       { _id },
       { $set: { status: nextStatus, endedAt: existing.endedAt ?? now, updatedAt: now } },
     );
-    this.clearSessionKalmanFilters(sessionId);
     this.batcher.invalidateRoutingCache();
 
     const updated = await this.mongo.collections.sessions.findOne({ _id });
@@ -485,7 +435,6 @@ export class TrackingService {
           },
         },
       );
-      this.clearSessionKalmanFilters(sessionId);
       const updated = await this.mongo.collections.sessions.findOne({ _id });
       const mapped = updated ? toSession(updated, this.publicWebUrl) : undefined;
       return {
@@ -553,18 +502,11 @@ export class TrackingService {
         sessionId,
         userId: user.id,
       });
-      this.clearSessionKalmanFilters(sessionId);
     }
 
-    const expanded = this.expandStandaloneWatchPayloads(
-      payloads,
-      sessionId,
-      user.id,
-    );
-
     const now = new Date();
-    if (expanded.length > 0) {
-      const docs: PositionDocument[] = expanded.map((payload) => ({
+    if (payloads.length > 0) {
+      const docs: PositionDocument[] = payloads.map((payload) => ({
         sessionId,
         userId: user.id,
         userDisplayName: payload.userDisplayName ?? user.displayName,
@@ -607,7 +549,7 @@ export class TrackingService {
     return {
       sessionId,
       userId: user.id,
-      replacedCount: expanded.length,
+      replacedCount: payloads.length,
       serverChecksum,
       serverCount,
     };
@@ -1728,17 +1670,8 @@ export class TrackingService {
       return { inserted: 0, latest: null };
     }
 
-    const expandedPayloads = this.expandStandaloneWatchPayloads(
-      payloads,
-      sessionId,
-      user.id,
-    );
-    if (expandedPayloads.length === 0) {
-      return { inserted: 0, latest: null };
-    }
-
     const now = new Date();
-    const docs: PositionDocument[] = expandedPayloads.map((payload) => {
+    const docs: PositionDocument[] = payloads.map((payload) => {
       const location = toGeoJsonPoint(payload.latitude, payload.longitude);
       const recordedAt = payload.recordedAt ? new Date(payload.recordedAt) : now;
       return {
@@ -1762,7 +1695,7 @@ export class TrackingService {
       };
     });
 
-    const lastPayload = expandedPayloads[expandedPayloads.length - 1];
+    const lastPayload = payloads[payloads.length - 1];
     const lastDoc = docs[docs.length - 1];
 
     const deviceDoc: DeviceDocument = {
@@ -1816,12 +1749,7 @@ export class TrackingService {
   }
 
   async ingestTelemetry(payload: TelemetryIngestPayload): Promise<IngestResult> {
-    const expanded = this.expandStandaloneWatchPayloads(
-      [payload],
-      payload.sessionId ?? 'standalone',
-      payload.userId ?? payload.deviceId,
-    );
-    const items = expanded.length > 0 ? expanded : [payload];
+    const items = [payload];
     const updatedAt = new Date();
 
     const positionDocs: PositionDocument[] = items.map((item) => ({
