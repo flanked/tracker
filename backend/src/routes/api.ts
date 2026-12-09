@@ -254,6 +254,7 @@ export function registerApiRoutes(
         productionMode: config.productionMode,
         mqttPort: config.mqttPort,
         wsConnections: hub.connectionCount,
+        telemetryBatcher: tracking.getBatcherStats(),
         timestamp: new Date().toISOString(),
       };
     } catch (error) {

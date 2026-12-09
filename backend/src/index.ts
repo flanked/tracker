@@ -117,7 +117,11 @@ async function main(): Promise<void> {
   app.log.info('Connected to MongoDB and verified 2dsphere GIS + session indexes');
 
   const auth = new AuthService(mongo, config.authSecret);
-  const tracking = new TrackingService(mongo, config.publicWebUrl);
+  const tracking = new TrackingService(mongo, config.publicWebUrl, {
+    flushIntervalMs: config.telemetryBatchFlushMs,
+    maxBatchSize: config.telemetryBatchMaxSize,
+    cacheTtlMs: config.routingCacheTtlMs,
+  });
   const deviceProfiles = new DeviceProfileService(mongo);
   const emailInvites = new MockEmailInviteService(app.log);
   const social = new SocialService(mongo, emailInvites, config.publicWebUrl);
@@ -167,6 +171,7 @@ async function main(): Promise<void> {
     app.log.info({ signal }, 'Shutting down tracking backend');
     await mqttTcpServer.close();
     await app.close();
+    await tracking.shutdownBatcher();
     await mongo.close();
     process.exit(0);
   };

@@ -20,6 +20,9 @@ export interface AppConfig {
   mongodbUri: string;
   mongodbDb: string;
   positionTtlSeconds: number;
+  telemetryBatchFlushMs: number;
+  telemetryBatchMaxSize: number;
+  routingCacheTtlMs: number;
   apiKey: string;
   authSecret: string;
   publicWebUrl: string;
@@ -34,6 +37,18 @@ export function loadConfig(): AppConfig {
   const mqttPort = Number.parseInt(process.env.MQTT_PORT ?? '1883', 10);
   const positionTtlSeconds = Number.parseInt(
     process.env.POSITION_TTL_SECONDS ?? '2592000',
+    10,
+  );
+  const telemetryBatchFlushMs = Number.parseInt(
+    process.env.TELEMETRY_BATCH_FLUSH_MS ?? '150',
+    10,
+  );
+  const telemetryBatchMaxSize = Number.parseInt(
+    process.env.TELEMETRY_BATCH_MAX_SIZE ?? '500',
+    10,
+  );
+  const routingCacheTtlMs = Number.parseInt(
+    process.env.ROUTING_CACHE_TTL_MS ?? '5000',
     10,
   );
   const nodeEnv = process.env.NODE_ENV ?? 'development';
@@ -68,6 +83,13 @@ export function loadConfig(): AppConfig {
     mongodbUri: process.env.MONGODB_URI ?? 'mongodb://localhost:27017/tracking',
     mongodbDb: process.env.MONGODB_DB ?? 'tracking',
     positionTtlSeconds: Number.isFinite(positionTtlSeconds) ? positionTtlSeconds : 2592000,
+    telemetryBatchFlushMs: Number.isFinite(telemetryBatchFlushMs)
+      ? telemetryBatchFlushMs
+      : 150,
+    telemetryBatchMaxSize: Number.isFinite(telemetryBatchMaxSize)
+      ? telemetryBatchMaxSize
+      : 500,
+    routingCacheTtlMs: Number.isFinite(routingCacheTtlMs) ? routingCacheTtlMs : 5000,
     apiKey: process.env.API_KEY ?? '',
     authSecret: process.env.AUTH_SECRET ?? 'dev-tracking-secret-change-me',
     publicWebUrl: (process.env.PUBLIC_WEB_URL ?? 'http://localhost:3000').replace(/\/+$/, ''),

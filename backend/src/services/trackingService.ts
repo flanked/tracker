@@ -49,6 +49,11 @@ import type {
   PositionDocument,
   SessionDocument,
 } from '../db/mongo.js';
+import {
+  TelemetryWriteBatcher,
+  type TelemetryBatcherConfig,
+  type TelemetryBatcherStats,
+} from './telemetryBatcher.js';
 
 export interface IngestResult {
   snapshot: TrackedDeviceSnapshot;
@@ -133,11 +138,27 @@ function toSession(doc: SessionDocument, publicWebUrl: string): TrackingSession 
 
 export class TrackingService {
   private readonly standaloneWatchKalman = new Map<string, GpsKalmanInterpolator>();
+  private readonly batcher: TelemetryWriteBatcher;
 
   constructor(
     private readonly mongo: MongoTrackingDatabase,
     private readonly publicWebUrl: string,
-  ) {}
+    batcherConfig?: TelemetryBatcherConfig,
+  ) {
+    this.batcher = new TelemetryWriteBatcher(mongo, batcherConfig);
+  }
+
+  async flushPendingWrites(): Promise<void> {
+    await this.batcher.flush();
+  }
+
+  async shutdownBatcher(): Promise<void> {
+    await this.batcher.shutdown();
+  }
+
+  getBatcherStats(): TelemetryBatcherStats {
+    return this.batcher.getStats();
+  }
 
   /**
    * Applies the 10 Hz IMU-fused Kalman interpolation filter to raw standalone
@@ -281,6 +302,7 @@ export class TrackingService {
 
     const result = await this.mongo.collections.sessions.insertOne(doc);
     doc._id = result.insertedId;
+    this.batcher.invalidateRoutingCache();
     return toSession(doc, this.publicWebUrl);
   }
 
@@ -325,6 +347,7 @@ export class TrackingService {
     }
 
     await this.mongo.collections.sessions.updateOne({ _id }, updateOps);
+    this.batcher.invalidateRoutingCache();
     const updated = await this.mongo.collections.sessions.findOne({ _id });
     if (!updated) throw new Error('Session disappeared after start.');
     return toSession(updated, this.publicWebUrl);
@@ -366,6 +389,7 @@ export class TrackingService {
         ),
       );
     }
+    this.batcher.invalidateRoutingCache();
     return stoppedSessions;
   }
 
@@ -373,6 +397,7 @@ export class TrackingService {
     if (!ObjectId.isValid(sessionId)) {
       throw new Error('Invalid session ID.');
     }
+    await this.batcher.flush();
     const _id = new ObjectId(sessionId);
     const existing = await this.mongo.collections.sessions.findOne({ _id });
     if (!existing) {
@@ -392,6 +417,7 @@ export class TrackingService {
       { $set: { status: nextStatus, endedAt: existing.endedAt ?? now, updatedAt: now } },
     );
     this.clearSessionKalmanFilters(sessionId);
+    this.batcher.invalidateRoutingCache();
 
     const updated = await this.mongo.collections.sessions.findOne({ _id });
     if (!updated) throw new Error('Session disappeared after update.');
@@ -412,6 +438,7 @@ export class TrackingService {
     if (!ObjectId.isValid(sessionId)) {
       throw new Error('Invalid session ID.');
     }
+    await this.batcher.flush();
     const _id = new ObjectId(sessionId);
     const session = await this.mongo.collections.sessions.findOne({ _id });
     if (!session) {
@@ -509,6 +536,7 @@ export class TrackingService {
     if (!ObjectId.isValid(sessionId)) {
       throw new Error('Invalid session ID.');
     }
+    await this.batcher.flush();
     const _id = new ObjectId(sessionId);
     const session = await this.mongo.collections.sessions.findOne({ _id });
     if (!session) {
@@ -671,6 +699,7 @@ export class TrackingService {
     }
 
     await this.mongo.collections.sessions.updateOne({ _id }, updateDoc);
+    this.batcher.invalidateRoutingCache();
     const updated = await this.mongo.collections.sessions.findOne({ _id });
     if (!updated) throw new Error('Event session disappeared after update.');
     return toSession(updated, this.publicWebUrl);
@@ -690,6 +719,7 @@ export class TrackingService {
     if (!ObjectId.isValid(sessionId)) {
       throw new Error('Invalid session ID.');
     }
+    await this.batcher.flush();
     const _id = new ObjectId(sessionId);
     const existing = await this.mongo.collections.sessions.findOne({ _id });
     if (!existing) {
@@ -707,6 +737,7 @@ export class TrackingService {
       ),
       this.mongo.collections.sessions.deleteOne({ _id }),
     ]);
+    this.batcher.invalidateRoutingCache();
 
     return {
       result: {
@@ -931,6 +962,8 @@ export class TrackingService {
     if (!canAccess) {
       throw new Error('Forbidden: you do not have access to this session.');
     }
+
+    await this.batcher.flush();
 
     const positionDocs = await this.mongo.collections.positions
       .find({ sessionId })
@@ -1174,6 +1207,7 @@ export class TrackingService {
       { returnDocument: 'after' },
     );
     if (!updated) throw new Error('Session disappeared after update.');
+    this.batcher.invalidateRoutingCache();
     return toSession(updated, this.publicWebUrl);
   }
 
@@ -1209,6 +1243,7 @@ export class TrackingService {
       { returnDocument: 'after' },
     );
     if (!updated) throw new Error('Session disappeared after update.');
+    this.batcher.invalidateRoutingCache();
     return toSession(updated, this.publicWebUrl);
   }
 
@@ -1258,29 +1293,36 @@ export class TrackingService {
       throw new Error('MQTT tracker identifier is required.');
     }
 
-    let targetSessionDocs: SessionDocument[] = [];
-    if (input.sessionId && ObjectId.isValid(input.sessionId)) {
-      const explicitDoc = await this.mongo.collections.sessions.findOne({
-        _id: new ObjectId(input.sessionId),
-        $or: [
-          { ownerUserId },
-          { participantIds: ownerUserId },
-          { deviceProfileIds: deviceProfile.id },
-        ],
-      });
-      if (explicitDoc) targetSessionDocs = [explicitDoc];
-    } else {
-      // Priority 1: Active sessions explicitly attached to this user's Device Profile
-      targetSessionDocs = await this.mongo.collections.sessions
-        .find({
-          deviceProfileIds: deviceProfile.id,
-          status: 'active',
-        })
-        .sort({ updatedAt: -1 })
-        .toArray();
+    const routingCacheKey = input.sessionId
+      ? `explicit:${deviceProfile.id}:${ownerUserId}:${input.sessionId}`
+      : `profile:${deviceProfile.id}:${ownerUserId}`;
 
-      // Priority 2: Scheduled sessions explicitly attached to this user's Device Profile
-      if (targetSessionDocs.length === 0) {
+    const targetSessionDocs = await this.batcher.getOrLoadRoutingSessions(
+      routingCacheKey,
+      async () => {
+        if (input.sessionId && ObjectId.isValid(input.sessionId)) {
+          const explicitDoc = await this.mongo.collections.sessions.findOne({
+            _id: new ObjectId(input.sessionId),
+            $or: [
+              { ownerUserId },
+              { participantIds: ownerUserId },
+              { deviceProfileIds: deviceProfile.id },
+            ],
+          });
+          return explicitDoc ? [explicitDoc] : [];
+        }
+
+        // Priority 1: Active sessions explicitly attached to this user's Device Profile
+        const activeAttached = await this.mongo.collections.sessions
+          .find({
+            deviceProfileIds: deviceProfile.id,
+            status: 'active',
+          })
+          .sort({ updatedAt: -1 })
+          .toArray();
+        if (activeAttached.length > 0) return activeAttached;
+
+        // Priority 2: Scheduled sessions explicitly attached to this user's Device Profile
         const scheduledAttached = await this.mongo.collections.sessions.findOne(
           {
             deviceProfileIds: deviceProfile.id,
@@ -1288,11 +1330,9 @@ export class TrackingService {
           },
           { sort: { scheduledStartAt: 1, updatedAt: -1 } },
         );
-        if (scheduledAttached) targetSessionDocs = [scheduledAttached];
-      }
+        if (scheduledAttached) return [scheduledAttached];
 
-      // Priority 3: Fallback to owner's most recent active session
-      if (targetSessionDocs.length === 0) {
+        // Priority 3: Fallback to owner's most recent active session
         const fallbackActive = await this.mongo.collections.sessions.findOne(
           {
             $or: [{ ownerUserId }, { participantIds: ownerUserId }],
@@ -1300,9 +1340,9 @@ export class TrackingService {
           },
           { sort: { startedAt: -1 } },
         );
-        if (fallbackActive) targetSessionDocs = [fallbackActive];
-      }
-    }
+        return fallbackActive ? [fallbackActive] : [];
+      },
+    );
 
     if (targetSessionDocs.length === 0) {
       throw new Error(
@@ -1325,7 +1365,8 @@ export class TrackingService {
     const location = toGeoJsonPoint(input.latitude, input.longitude);
     const sampleProtocol = input.protocol ?? 'mqtt_ws';
 
-    for (let sessionDoc of targetSessionDocs) {
+    for (let i = 0; i < targetSessionDocs.length; i += 1) {
+      let sessionDoc = targetSessionDocs[i];
       if (!sessionDoc._id) continue;
       const sessionId = sessionDoc._id.toHexString();
       const existingClaim = sessionDoc.trackerClaims?.[cleanTrackerId];
@@ -1362,14 +1403,12 @@ export class TrackingService {
           },
           updatedAt: now,
         };
-      } else {
-        await this.mongo.collections.sessions.updateOne(
-          { _id: sessionDoc._id },
-          { $set: { updatedAt: now } },
-        );
+        // Keep the cached routing entry up to date so subsequent samples see the tracker immediately
+        targetSessionDocs[i] = sessionDoc;
       }
 
       const positionDoc: PositionDocument = {
+        _id: new ObjectId(),
         sessionId,
         userId: attributedUserId,
         userDisplayName: attributedDisplayName,
@@ -1419,14 +1458,12 @@ export class TrackingService {
         updatedAt: now,
       };
 
-      const [, insertRes] = await Promise.all([
-        this.mongo.collections.devices.replaceOne(
-          { _id: deviceDoc._id },
-          deviceDoc,
-          { upsert: true },
-        ),
-        this.mongo.collections.positions.insertOne(positionDoc),
-      ]);
+      const [insertedId] = this.batcher.enqueue({
+        positions: [positionDoc],
+        device: deviceDoc,
+        touchSessionId: trackerAdded ? undefined : sessionId,
+        touchAt: now,
+      });
 
       const alerts = await this.evaluateGeofences(
         location,
@@ -1435,7 +1472,7 @@ export class TrackingService {
         now,
       );
 
-      const sample = toPositionSample(positionDoc, insertRes.insertedId.toHexString());
+      const sample = toPositionSample(positionDoc, insertedId);
       routedSessions.push({
         result: {
           snapshot: toSnapshot(deviceDoc),
@@ -1476,6 +1513,8 @@ export class TrackingService {
     if (!cleanTrackerId) {
       throw new Error('Tracker ID is required.');
     }
+
+    await this.batcher.flush();
 
     const _id = new ObjectId(sessionId);
     const doc = await this.mongo.collections.sessions.findOne({ _id });
@@ -1576,6 +1615,7 @@ export class TrackingService {
     if (!refreshed) {
       throw new Error('Event session not found after claiming tracker.');
     }
+    this.batcher.invalidateRoutingCache();
 
     return {
       claimed: true,
@@ -1619,6 +1659,8 @@ export class TrackingService {
     if (!canAccess) {
       throw new Error('Forbidden: you do not have access to this session.');
     }
+
+    await this.batcher.flush();
 
     const latestByUser = await this.mongo.collections.positions
       .aggregate<{ _id: string; latest: PositionDocument }>([
@@ -1720,11 +1762,8 @@ export class TrackingService {
       };
     });
 
-    const insertResult = await this.mongo.collections.positions.insertMany(docs);
     const lastPayload = expandedPayloads[expandedPayloads.length - 1];
     const lastDoc = docs[docs.length - 1];
-    const lastInsertedId = insertResult.insertedIds[docs.length - 1]?.toHexString()
-      ?? `${lastDoc.deviceId}-${lastDoc.recordedAt.getTime()}`;
 
     const deviceDoc: DeviceDocument = {
       _id: lastPayload.deviceId,
@@ -1749,17 +1788,15 @@ export class TrackingService {
       updatedAt: now,
     };
 
-    await Promise.all([
-      this.mongo.collections.devices.replaceOne(
-        { _id: lastPayload.deviceId },
-        deviceDoc,
-        { upsert: true },
-      ),
-      this.mongo.collections.sessions.updateOne(
-        { _id: session._id },
-        { $set: { updatedAt: now } },
-      ),
-    ]);
+    const insertedIds = this.batcher.enqueue({
+      positions: docs,
+      device: deviceDoc,
+      touchSessionId: sessionId,
+      touchAt: now,
+    });
+    const lastInsertedId =
+      insertedIds[insertedIds.length - 1] ??
+      `${lastDoc.deviceId}-${lastDoc.recordedAt.getTime()}`;
 
     const alerts = await this.evaluateGeofences(
       lastDoc.location,
@@ -1832,17 +1869,15 @@ export class TrackingService {
       updatedAt,
     };
 
-    const [, insertManyRes] = await Promise.all([
-      this.mongo.collections.devices.replaceOne(
-        { _id: latestItem.deviceId },
-        deviceDoc,
-        { upsert: true },
-      ),
-      this.mongo.collections.positions.insertMany(positionDocs),
-    ]);
+    const insertedIds = this.batcher.enqueue({
+      positions: positionDocs,
+      device: deviceDoc,
+      touchSessionId: latestItem.sessionId,
+      touchAt: updatedAt,
+    });
 
     const lastId =
-      insertManyRes.insertedIds[positionDocs.length - 1]?.toHexString() ??
+      insertedIds[insertedIds.length - 1] ??
       `${latestPos.deviceId}-${latestPos.recordedAt.getTime()}`;
 
     const alerts = await this.evaluateGeofences(
@@ -1865,19 +1900,11 @@ export class TrackingService {
     entityId: string,
     triggeredAt: Date,
   ): Promise<GeofenceAlertEvent[]> {
-    const matchingGeofences = await this.mongo.collections.geofences
-      .find({
-        active: true,
-        geometry: {
-          $geoIntersects: {
-            $geometry: location,
-          },
-        },
-      })
-      .toArray();
+    const [lon, lat] = location.coordinates;
+    const matchingGeofences = await this.batcher.matchActiveGeofencesInMemory(lon, lat);
 
     return matchingGeofences.map((gf) => ({
-      geofenceId: gf._id?.toHexString() ?? gf.name,
+      geofenceId: gf.id,
       geofenceName: gf.name,
       deviceId,
       entityId,
@@ -1887,6 +1914,7 @@ export class TrackingService {
   }
 
   async listDevices(limit = 100): Promise<TrackedDeviceSnapshot[]> {
+    await this.batcher.flush();
     const docs = await this.mongo.collections.devices
       .find({})
       .sort({ updatedAt: -1 })
@@ -1902,6 +1930,7 @@ export class TrackingService {
     maxDistanceMeters: number,
     limit = 50,
   ): Promise<NearbyDeviceResult[]> {
+    await this.batcher.flush();
     const origin = toGeoJsonPoint(latitude, longitude);
     const docs = await this.mongo.collections.devices
       .aggregate<DeviceDocument & { distanceMeters: number }>([
@@ -1928,6 +1957,7 @@ export class TrackingService {
     polygon: GeoJsonPolygon,
     limit = 100,
   ): Promise<TrackedDeviceSnapshot[]> {
+    await this.batcher.flush();
     const docs = await this.mongo.collections.devices
       .find({
         lastLocation: {
@@ -1948,6 +1978,7 @@ export class TrackingService {
     toIso?: string,
     limit = 250,
   ): Promise<PositionHistorySample[]> {
+    await this.batcher.flush();
     const query: {
       deviceId: string;
       recordedAt?: { $gte?: Date; $lte?: Date };
@@ -1989,6 +2020,7 @@ export class TrackingService {
     };
 
     const result = await this.mongo.collections.geofences.insertOne(doc);
+    this.batcher.invalidateGeofenceCache();
     return {
       id: result.insertedId.toHexString(),
       name: doc.name,
