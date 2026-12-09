@@ -1,0 +1,1588 @@
+export type DeviceSourceType =
+  | 'wear_os'
+  | 'apple_watch'
+  | 'ble_gnss'
+  | 'ble_gps'
+  | 'mqtt_tracker'
+  | 'phone'
+  | 'simulator';
+
+export type DeviceProtocol =
+  | 'wearable_data_layer'
+  | 'watch_connectivity'
+  | 'nmea_ble'
+  | 'gatt_lns'
+  | 'mqtt_ws'
+  | 'mqtt_tcp'
+  | 'device_gps'
+  | 'direct_api'
+  | 'simulator';
+
+export type TrackedEntityKind = 'person' | 'object' | 'vehicle';
+
+export type ActivityType =
+  | 'running'
+  | 'walking'
+  | 'skiing'
+  | 'football'
+  | 'soccer'
+  | 'hiking'
+  | 'cycling'
+  | 'other';
+
+export const ACTIVITY_TYPES: ReadonlyArray<{ id: ActivityType; label: string }> = [
+  { id: 'running', label: 'Running' },
+  { id: 'walking', label: 'Walking' },
+  { id: 'skiing', label: 'Skiing' },
+  { id: 'football', label: 'Football' },
+  { id: 'soccer', label: 'Soccer' },
+  { id: 'hiking', label: 'Hiking' },
+  { id: 'cycling', label: 'Cycling' },
+  { id: 'other', label: 'Other' },
+];
+
+export type UserGender = 'male' | 'female' | 'other' | 'not_specified';
+
+export const GENDER_OPTIONS: ReadonlyArray<{ id: UserGender; label: string }> = [
+  { id: 'male', label: 'Male' },
+  { id: 'female', label: 'Female' },
+  { id: 'other', label: 'Other' },
+  { id: 'not_specified', label: 'Not Specified' },
+];
+
+export type PreferredTrackingDevice =
+  | 'auto'
+  | 'wear_os'
+  | 'apple_watch'
+  | 'ble_gnss'
+  | 'phone';
+
+export const PREFERRED_TRACKING_DEVICE_OPTIONS: ReadonlyArray<{
+  id: PreferredTrackingDevice;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'auto',
+    label: 'Auto (Recommended)',
+    description:
+      'Prioritizes attached Wear OS, Apple Watch, or Bluetooth GNSS; otherwise uses Phone GPS',
+  },
+  {
+    id: 'wear_os',
+    label: 'Wear OS Watch',
+    description: 'Use paired Wear OS watch (1 Hz GPS + 10 Hz Kalman interpolation)',
+  },
+  {
+    id: 'apple_watch',
+    label: 'Apple Watch',
+    description: 'Use paired Apple Watch (1 Hz GPS + 10 Hz Kalman interpolation)',
+  },
+  {
+    id: 'ble_gnss',
+    label: 'Bluetooth GNSS (NMEA)',
+    description: 'Use paired external Bluetooth GNSS receiver (native 10 Hz GPS)',
+  },
+  {
+    id: 'phone',
+    label: 'Phone GPS',
+    description: 'Use phone internal GPS (1 Hz GPS + 10 Hz Kalman & IMU fusion)',
+  },
+];
+
+export type PreferredUpdateRate = 'auto' | 1 | 2 | 5 | 10;
+
+export const PREFERRED_UPDATE_RATE_OPTIONS: ReadonlyArray<{
+  id: PreferredUpdateRate;
+  label: string;
+  description: string;
+}> = [
+  {
+    id: 'auto',
+    label: 'Auto (Recommended)',
+    description:
+      'Watches & Phone: 1 Hz GPS + 10 Hz Kalman & IMU fusion; Bluetooth GNSS: native 10 Hz GPS',
+  },
+  {
+    id: 1,
+    label: '1 Hz',
+    description: '1 update per second (1000 ms)',
+  },
+  {
+    id: 2,
+    label: '2 Hz',
+    description: '2 updates per second (500 ms)',
+  },
+  {
+    id: 5,
+    label: '5 Hz',
+    description: '5 updates per second (200 ms)',
+  },
+  {
+    id: 10,
+    label: '10 Hz',
+    description: '10 updates per second (100 ms high precision)',
+  },
+];
+
+export const MINIMUM_USER_AGE_YEARS = 18;
+
+export type SessionVisibility = 'private' | 'public_event';
+export type SessionStatus = 'scheduled' | 'active' | 'finished' | 'completed' | 'stopped';
+export type SessionFilterScope = 'all' | 'mine';
+export type TrackingRateMode = 'high_frequency' | 'normal_low_frequency';
+
+export function isSessionEnded(status: SessionStatus): boolean {
+  return status === 'finished' || status === 'completed' || status === 'stopped';
+}
+
+export interface SessionChecksumRecord {
+  checksum: string;
+  sampleCount: number;
+  verifiedAt: string;
+}
+
+export interface ChecksumVerificationRequest {
+  clientChecksum: string;
+  sampleCount: number;
+}
+
+export interface ChecksumVerificationResponse {
+  matched: boolean;
+  sessionId: string;
+  userId: string;
+  clientChecksum: string;
+  clientCount: number;
+  serverChecksum: string;
+  serverCount: number;
+  status: SessionStatus;
+  session?: TrackingSession;
+}
+
+export interface ReconcileTelemetryResponse {
+  sessionId: string;
+  userId: string;
+  replacedCount: number;
+  serverChecksum: string;
+  serverCount: number;
+}
+
+export const NORMAL_LOW_FREQUENCY_RATE_HZ = 0.2; // 1 fix every 5s when idle/standby
+
+/**
+ * MongoDB 2dsphere indexes require GeoJSON coordinates in [longitude, latitude] order.
+ */
+export interface GeoJsonPoint {
+  type: 'Point';
+  coordinates: [number, number];
+}
+
+export interface GeoJsonPolygon {
+  type: 'Polygon';
+  coordinates: number[][][];
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  gender: UserGender;
+  dateOfBirth: string; // YYYY-MM-DD
+  preferredTrackingDevice: PreferredTrackingDevice;
+  preferredUpdateRate: PreferredUpdateRate;
+  autoStartStopEvents: boolean;
+  createdAt: string;
+}
+
+export interface RegisterRequest {
+  email: string;
+  password: string;
+  firstName: string;
+  lastName: string;
+  gender: UserGender;
+  dateOfBirth: string; // YYYY-MM-DD
+}
+
+export interface UpdateProfileRequest {
+  firstName: string;
+  lastName: string;
+  gender: UserGender;
+  dateOfBirth: string; // YYYY-MM-DD
+  preferredTrackingDevice?: PreferredTrackingDevice;
+  preferredUpdateRate?: PreferredUpdateRate;
+  autoStartStopEvents?: boolean;
+}
+
+export interface AuthResponse {
+  token: string;
+  user: UserProfile;
+}
+
+export interface ActiveDeviceMetadata {
+  deviceId: string;
+  deviceName: string;
+  sourceType: DeviceSourceType;
+  protocol?: DeviceProtocol;
+  sampleRateHz: number;
+}
+
+export interface TrackingSession {
+  id: string;
+  ownerUserId: string;
+  ownerEmail: string;
+  ownerDisplayName: string;
+  locationName: string;
+  activityType: ActivityType;
+  visibility: SessionVisibility;
+  inviteOnly: boolean;
+  status: SessionStatus;
+  sampleRateHz: number;
+  deviceMetadata: ActiveDeviceMetadata;
+  invitedEmails: string[];
+  inviteToken?: string;
+  inviteUrl?: string;
+  participantIds: string[];
+  scheduledStartAt?: string;
+  scheduledEndAt?: string;
+  startedAt: string;
+  endedAt?: string;
+  verifiedChecksums?: Record<string, SessionChecksumRecord>;
+  trackerClaims?: Record<string, SessionTrackerClaim>;
+  /** User Device Profile IDs attached to this session for automatic MQTT tracker routing */
+  deviceProfileIds?: string[];
+  updatedAt: string;
+}
+
+export interface DeviceProfile {
+  id: string;
+  userId: string;
+  name: string;
+  description: string;
+  /** True when an active Device Access Token exists; false once revoked and cleared from DB */
+  hasActiveToken: boolean;
+  tokenPreview: string;
+  tokenRevokedAt?: string;
+  wsPath: string;
+  lastConnectedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateDeviceProfileRequest {
+  name: string;
+  description?: string;
+}
+
+export interface UpdateDeviceProfileRequest {
+  name: string;
+  description?: string;
+}
+
+export interface DeviceProfileWithTokenResponse {
+  profile: DeviceProfile;
+  deviceAccessToken: string;
+}
+
+export interface RevokeDeviceTokenResponse {
+  profile: DeviceProfile;
+  revoked: boolean;
+}
+
+export interface SessionTrackerClaim {
+  trackerId: string;
+  deviceProfileId?: string;
+  claimedByUserId?: string;
+  claimedByDisplayName?: string;
+  claimedAt?: string;
+  firstSeenAt: string;
+}
+
+export interface ClaimTrackerResponse {
+  claimed: boolean;
+  sessionId: string;
+  trackerId: string;
+  reassignedPositionsCount: number;
+  session: TrackingSession;
+}
+
+export interface UpdateSessionRequest {
+  locationName: string;
+  activityType: ActivityType;
+  scheduledStartAt?: string | null;
+  scheduledEndAt?: string | null;
+  deviceProfileIds?: string[];
+}
+
+export interface DeleteSessionResponse {
+  deleted: boolean;
+  sessionId: string;
+  deletedPositionsCount: number;
+}
+
+export interface TelemetryIngestPayload {
+  deviceId: string;
+  deviceName?: string;
+  sourceType: DeviceSourceType;
+  protocol?: DeviceProtocol;
+  sessionId?: string;
+  userId?: string;
+  userDisplayName?: string;
+  activityType?: ActivityType;
+  entityId?: string;
+  entityKind?: TrackedEntityKind;
+  latitude: number;
+  longitude: number;
+  altitudeMeters?: number;
+  accuracyMeters?: number;
+  speedMetersPerSec?: number;
+  headingDegrees?: number;
+  batteryPercent?: number;
+  satellites?: number;
+  hdop?: number;
+  nmeaSentence?: string;
+  recordedAt?: string;
+  imuSamples?: Array<{
+    timestampMs: number;
+    accelEastMps2: number;
+    accelNorthMps2: number;
+    accelUpMps2?: number;
+    headingDegrees?: number;
+  }>;
+  metadata?: Record<string, string | number | boolean>;
+}
+
+export interface TrackedDeviceSnapshot {
+  deviceId: string;
+  deviceName: string;
+  sourceType: DeviceSourceType;
+  protocol?: DeviceProtocol;
+  sessionId?: string;
+  userId?: string;
+  userDisplayName?: string;
+  entityId: string;
+  entityKind: TrackedEntityKind;
+  location: GeoJsonPoint;
+  altitudeMeters?: number;
+  accuracyMeters?: number;
+  speedMetersPerSec?: number;
+  headingDegrees?: number;
+  batteryPercent?: number;
+  satellites?: number;
+  hdop?: number;
+  recordedAt: string;
+  updatedAt: string;
+}
+
+export interface PositionHistorySample {
+  id: string;
+  sessionId?: string;
+  userId?: string;
+  userDisplayName?: string;
+  deviceId: string;
+  deviceName?: string;
+  entityId: string;
+  sourceType: DeviceSourceType;
+  protocol?: DeviceProtocol;
+  location: GeoJsonPoint;
+  altitudeMeters?: number;
+  accuracyMeters?: number;
+  speedMetersPerSec?: number;
+  headingDegrees?: number;
+  satellites?: number;
+  hdop?: number;
+  recordedAt: string;
+}
+
+export interface SessionParticipantSummary {
+  userId: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  email?: string;
+  isAnonymousTracker?: boolean;
+  trackerId?: string;
+  deviceProfileId?: string;
+}
+
+export interface SessionParticipantTrack {
+  userId: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  email?: string;
+  deviceName?: string;
+  sourceType?: DeviceSourceType;
+  isAnonymousTracker?: boolean;
+  trackerId?: string;
+  deviceProfileId?: string;
+  samples: PositionHistorySample[];
+}
+
+export interface SessionDetailResponse {
+  session: TrackingSession;
+  participants: SessionParticipantSummary[];
+  tracks: SessionParticipantTrack[];
+}
+
+export interface EventPreview {
+  id: string;
+  locationName: string;
+  activityType: ActivityType;
+  ownerDisplayName: string;
+  status: SessionStatus;
+  inviteOnly: boolean;
+  participantCount: number;
+  scheduledStartAt?: string;
+  scheduledEndAt?: string;
+  startedAt: string;
+}
+
+export interface SocialUserSummary {
+  userId: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  email: string;
+  followedAt: string;
+}
+
+export interface FollowedUserEventsResponse {
+  user: {
+    userId: string;
+    firstName: string;
+    lastName: string;
+    displayName: string;
+    email: string;
+  };
+  upcoming: TrackingSession[];
+  past: TrackingSession[];
+}
+
+export type InviteFriendResponse =
+  | {
+      status: 'followed' | 'already_following';
+      followedUser: SocialUserSummary;
+      message: string;
+    }
+  | {
+      status: 'invited_mock';
+      email: string;
+      message: string;
+    };
+
+export interface GeofenceDefinition {
+  id: string;
+  name: string;
+  description?: string;
+  geometry: GeoJsonPolygon;
+  active: boolean;
+  createdAt: string;
+}
+
+export interface GeofenceAlertEvent {
+  geofenceId: string;
+  geofenceName: string;
+  deviceId: string;
+  entityId: string;
+  location: GeoJsonPoint;
+  triggeredAt: string;
+}
+
+export interface NearbyDeviceResult {
+  device: TrackedDeviceSnapshot;
+  distanceMeters: number;
+}
+
+export type WsClientMessage =
+  | {
+      type: 'subscribe';
+      entityIds?: string[];
+      deviceIds?: string[];
+      sessionIds?: string[];
+    }
+  | {
+      type: 'session:live:subscribe';
+      sessionId: string;
+    }
+  | {
+      type: 'session:live:unsubscribe';
+      sessionId?: string;
+    }
+  | { type: 'telemetry:ingest'; payload: TelemetryIngestPayload }
+  | { type: 'ping' };
+
+export type WsServerMessage =
+  | { type: 'ready'; serverTime: string }
+  | { type: 'pong'; serverTime: string }
+  | { type: 'position:update'; data: TrackedDeviceSnapshot }
+  | { type: 'session:position'; sessionId: string; data: PositionHistorySample }
+  | {
+      type: 'session:live:snapshot';
+      sessionId: string;
+      positions: PositionHistorySample[];
+      orderedUserIds: string[];
+    }
+  | { type: 'session:status'; data: TrackingSession }
+  | {
+      type: 'session:started';
+      session: TrackingSession;
+      triggeredByUserId: string;
+      triggeredByName: string;
+    }
+  | {
+      type: 'session:stopped';
+      session: TrackingSession;
+      reason: 'manual' | 'scheduled_end';
+      triggeredByName?: string;
+    }
+  | { type: 'session:deleted'; sessionId: string }
+  | { type: 'geofence:alert'; data: GeofenceAlertEvent }
+  | { type: 'error'; message: string };
+
+/**
+ * Returns upcoming (scheduled) events ordered chronologically forward in time,
+ * starting with the event nearest to the current time.
+ */
+export function getUpcomingSessionsOrdered(
+  sessions: TrackingSession[],
+  nowMs: number = Date.now(),
+): TrackingSession[] {
+  const upcoming = sessions.filter((s) => {
+    if (s.status !== 'scheduled') return false;
+    // Keep scheduled events that haven't passed their scheduled end time (or up to 2h after start if no end time)
+    const endMs = s.scheduledEndAt
+      ? new Date(s.scheduledEndAt).getTime()
+      : new Date(s.scheduledStartAt ?? s.startedAt).getTime() + 2 * 60 * 60 * 1000;
+    return endMs >= nowMs;
+  });
+
+  return upcoming.sort((a, b) => {
+    const aMs = new Date(a.scheduledStartAt ?? a.startedAt).getTime();
+    const bMs = new Date(b.scheduledStartAt ?? b.startedAt).getTime();
+    return aMs - bMs;
+  });
+}
+
+export function getPastSessionsOrdered(
+  sessions: TrackingSession[],
+): TrackingSession[] {
+  return sessions
+    .filter((s) => s.status !== 'scheduled')
+    .sort(
+      (a, b) =>
+        new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+    );
+}
+
+export function isUserPartOfSession(
+  session: TrackingSession,
+  userId: string,
+): boolean {
+  return (
+    session.ownerUserId === userId || session.participantIds.includes(userId)
+  );
+}
+
+/**
+ * Strictly restricts sessions to only events of the active user or followed users
+ * ('all'), or only the active user's own events ('mine').
+ */
+export function filterSessionsByScope(
+  sessions: TrackingSession[],
+  currentUserId: string,
+  followingUserIds: string[],
+  scope: SessionFilterScope,
+): TrackingSession[] {
+  if (scope === 'mine') {
+    return sessions.filter((s) => isUserPartOfSession(s, currentUserId));
+  }
+  const allowed = new Set<string>([currentUserId, ...followingUserIds]);
+  return sessions.filter(
+    (s) =>
+      allowed.has(s.ownerUserId) ||
+      s.participantIds.some((pid) => allowed.has(pid)),
+  );
+}
+
+export function formatRelativeEventTime(
+  targetIso: string,
+  nowMs: number = Date.now(),
+): string {
+  const diffMs = new Date(targetIso).getTime() - nowMs;
+  if (diffMs <= 0) {
+    const pastMin = Math.floor(Math.abs(diffMs) / 60000);
+    return pastMin <= 1 ? 'Starting now' : `Started ${pastMin}m ago (awaiting start)`;
+  }
+  const totalMin = Math.ceil(diffMs / 60000);
+  if (totalMin < 60) return `Starts in ${totalMin}m`;
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours < 24) return mins > 0 ? `Starts in ${hours}h ${mins}m` : `Starts in ${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `Starts in ${days}d ${remHours}h` : `Starts in ${days}d`;
+}
+
+export function toGeoJsonPoint(latitude: number, longitude: number): GeoJsonPoint {
+  assertValidCoordinates(latitude, longitude);
+  return {
+    type: 'Point',
+    coordinates: [longitude, latitude],
+  };
+}
+
+export function assertValidCoordinates(latitude: number, longitude: number): void {
+  if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90) {
+    throw new Error(`Invalid latitude: ${latitude}. Must be between -90 and 90.`);
+  }
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180) {
+    throw new Error(`Invalid longitude: ${longitude}. Must be between -180 and 180.`);
+  }
+}
+
+export function isValidPolygonRing(ring: number[][]): boolean {
+  if (ring.length < 4) return false;
+  const first = ring[0];
+  const last = ring[ring.length - 1];
+  if (first[0] !== last[0] || first[1] !== last[1]) return false;
+  return ring.every(
+    (pt) =>
+      Array.isArray(pt) &&
+      pt.length === 2 &&
+      Number.isFinite(pt[0]) &&
+      pt[0] >= -180 &&
+      pt[0] <= 180 &&
+      Number.isFinite(pt[1]) &&
+      pt[1] >= -90 &&
+      pt[1] <= 90,
+  );
+}
+
+export function clampSampleRateHz(hz: number): number {
+  if (!Number.isFinite(hz)) return 1;
+  return Math.min(10, Math.max(0.1, Math.round(hz * 10) / 10));
+}
+
+export function formatFullName(firstName: string, lastName: string): string {
+  return `${firstName.trim()} ${lastName.trim()}`.trim();
+}
+
+export function formatGenderLabel(gender: UserGender): string {
+  switch (gender) {
+    case 'male':
+      return 'Male';
+    case 'female':
+      return 'Female';
+    case 'other':
+      return 'Other';
+    case 'not_specified':
+      return 'Not Specified';
+  }
+}
+
+export function normalizeGender(raw?: string): UserGender {
+  const value = (raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (value === 'male') return 'male';
+  if (value === 'female') return 'female';
+  if (value === 'other' || value === 'non_binary') return 'other';
+  return 'not_specified';
+}
+
+export function normalizePreferredTrackingDevice(
+  raw?: string,
+): PreferredTrackingDevice {
+  const value = (raw ?? '').trim().toLowerCase();
+  if (
+    value === 'auto' ||
+    value === 'wear_os' ||
+    value === 'apple_watch' ||
+    value === 'ble_gnss' ||
+    value === 'phone'
+  ) {
+    return value;
+  }
+  return 'auto';
+}
+
+export function normalizePreferredUpdateRate(
+  raw?: string | number,
+): PreferredUpdateRate {
+  if (raw === 'auto' || raw === undefined || raw === null || raw === '') {
+    return 'auto';
+  }
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw), 10);
+  if (num === 1 || num === 2 || num === 5 || num === 10) {
+    return num;
+  }
+  return 'auto';
+}
+
+/**
+ * Resolves the effective location update rate (1–10 Hz) for a target device:
+ * - Wear OS, Apple Watch & Phone GPS: hardware GPS is assumed 1 Hz; a 10 Hz Kalman
+ *   filter with 10 Hz IMU sensor fusion interpolates estimated data points up to target rate.
+ * - External Bluetooth GNSS: assumed capable of native 10 Hz GPS sensor reading.
+ */
+export function resolveEffectiveUpdateRate(
+  preference: PreferredUpdateRate,
+  sourceType: DeviceSourceType,
+): {
+  sampleRateHz: number;
+  sensorRateHz: number;
+  kalmanInterpolationEnabled: boolean;
+  configurable: boolean;
+  rateNote: string;
+} {
+  const isBleNative = sourceType === 'ble_gnss' || sourceType === 'ble_gps';
+  const isWatch = sourceType === 'wear_os' || sourceType === 'apple_watch';
+  const isPhone = sourceType === 'phone';
+
+  if (preference === 'auto') {
+    if (isBleNative) {
+      return {
+        sampleRateHz: 10,
+        sensorRateHz: 10,
+        kalmanInterpolationEnabled: false,
+        configurable: false,
+        rateNote: 'Auto → Native 10 Hz Bluetooth GNSS sensor',
+      };
+    }
+    if (isWatch) {
+      return {
+        sampleRateHz: 10,
+        sensorRateHz: 1,
+        kalmanInterpolationEnabled: true,
+        configurable: false,
+        rateNote: 'Auto → 1 Hz watch GPS + 10 Hz Kalman & IMU fusion',
+      };
+    }
+    if (isPhone) {
+      return {
+        sampleRateHz: 10,
+        sensorRateHz: 1,
+        kalmanInterpolationEnabled: true,
+        configurable: true,
+        rateNote: 'Auto → 1 Hz phone GPS + 10 Hz Kalman & IMU fusion',
+      };
+    }
+    return {
+      sampleRateHz: 1,
+      sensorRateHz: 1,
+      kalmanInterpolationEnabled: false,
+      configurable: true,
+      rateNote: 'Auto → 1 Hz (configurable 1–10 Hz on device)',
+    };
+  }
+
+  const intervalMs = Math.round(1000 / preference);
+  if (isBleNative) {
+    return {
+      sampleRateHz: preference,
+      sensorRateHz: preference,
+      kalmanInterpolationEnabled: false,
+      configurable: false,
+      rateNote: `Manual → ${preference} Hz (Bluetooth GNSS native up to 10 Hz)`,
+    };
+  }
+
+  if (isWatch || isPhone) {
+    const useKalman = preference > 1;
+    const label = isWatch ? 'watch GPS' : 'phone GPS';
+    return {
+      sampleRateHz: preference,
+      sensorRateHz: 1,
+      kalmanInterpolationEnabled: useKalman,
+      configurable: isPhone,
+      rateNote: useKalman
+        ? `Manual → 1 Hz ${label} + ${preference} Hz Kalman & IMU fusion`
+        : `Manual → 1 Hz native ${label} (no interpolation)`,
+    };
+  }
+
+  return {
+    sampleRateHz: preference,
+    sensorRateHz: preference,
+    kalmanInterpolationEnabled: false,
+    configurable: true,
+    rateNote: `Manual → ${preference} Hz (${intervalMs} ms)`,
+  };
+}
+
+export function getUserInitials(firstName: string, lastName: string): string {
+  const f = firstName.trim().charAt(0).toUpperCase();
+  const l = lastName.trim().charAt(0).toUpperCase();
+  return `${f}${l}` || 'U';
+}
+
+export const GPS_ACCURACY_THRESHOLD_METERS = 10;
+export const GPS_SIGNAL_TIMEOUT_MS = 5000;
+
+export type TrackingSignalMode = 'gps' | 'ble_fallback' | 'gps_weak_no_ble';
+
+export interface GpsSignalEvaluation {
+  strong: boolean;
+  reason: 'strong' | 'weak_accuracy' | 'missing_accuracy' | 'stale' | 'no_fix';
+  accuracyMeters?: number;
+  ageMs?: number;
+}
+
+/**
+ * Evaluates whether a GPS fix is strong enough to be used as the primary tracking source:
+ * must be fresh (<= 5s old by default) and strictly better than 10m accuracy (< 10m).
+ */
+export function evaluateGpsSignal(
+  fix: { accuracyMeters?: number; recordedAt?: string } | null | undefined,
+  nowMs: number = Date.now(),
+  maxAccuracyMeters: number = GPS_ACCURACY_THRESHOLD_METERS,
+  maxAgeMs: number = GPS_SIGNAL_TIMEOUT_MS,
+): GpsSignalEvaluation {
+  if (!fix) {
+    return { strong: false, reason: 'no_fix' };
+  }
+
+  let ageMs: number | undefined;
+  if (fix.recordedAt) {
+    const parsedMs = new Date(fix.recordedAt).getTime();
+    if (Number.isFinite(parsedMs)) {
+      ageMs = Math.max(0, nowMs - parsedMs);
+      if (ageMs > maxAgeMs) {
+        return {
+          strong: false,
+          reason: 'stale',
+          accuracyMeters: fix.accuracyMeters,
+          ageMs,
+        };
+      }
+    }
+  }
+
+  if (
+    typeof fix.accuracyMeters !== 'number' ||
+    !Number.isFinite(fix.accuracyMeters) ||
+    fix.accuracyMeters <= 0
+  ) {
+    return { strong: false, reason: 'missing_accuracy', ageMs };
+  }
+
+  if (fix.accuracyMeters >= maxAccuracyMeters) {
+    return {
+      strong: false,
+      reason: 'weak_accuracy',
+      accuracyMeters: fix.accuracyMeters,
+      ageMs,
+    };
+  }
+
+  return {
+    strong: true,
+    reason: 'strong',
+    accuracyMeters: fix.accuracyMeters,
+    ageMs,
+  };
+}
+
+export function shouldFallbackToBluetoothLe(
+  gpsFix: { accuracyMeters?: number; recordedAt?: string } | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  return !evaluateGpsSignal(gpsFix, nowMs).strong;
+}
+
+export interface DeviceDetectionState {
+  preference: PreferredTrackingDevice;
+  sampleRateHz: number;
+  connectedBleGnss?: { deviceId: string; deviceName: string } | null;
+  wearOsAttached?: boolean;
+  appleWatchAttached?: boolean;
+  gpsSignal?: GpsSignalEvaluation | null;
+}
+
+/**
+ * Resolves the active tracking device from the user's profile preference.
+ * In 'auto' mode, uses GPS whenever GPS signal is strong (< 10m accuracy),
+ * and automatically falls back to Bluetooth LE when GPS is weak (>= 10m) or unavailable.
+ */
+export function resolveActiveTrackingDevice(state: DeviceDetectionState): {
+  device: ActiveDeviceMetadata;
+  resolutionNote: string;
+} {
+  const {
+    preference,
+    sampleRateHz,
+    connectedBleGnss,
+    wearOsAttached,
+    appleWatchAttached,
+    gpsSignal,
+  } = state;
+
+  if (preference === 'auto') {
+    const gpsIsStrong = Boolean(gpsSignal?.strong);
+    const accuracySuffix =
+      gpsSignal?.accuracyMeters !== undefined
+        ? `${gpsSignal.accuracyMeters.toFixed(1)}m`
+        : 'no fix';
+
+    // Prefer GPS when signal is strong (better than 10 meter accuracy)
+    if (gpsIsStrong) {
+      if (wearOsAttached) {
+        return {
+          device: {
+            deviceId: 'wearos-companion',
+            deviceName: 'Wear OS Watch',
+            sourceType: 'wear_os',
+            protocol: 'wearable_data_layer',
+            sampleRateHz,
+          },
+          resolutionNote: `Auto → Wear OS GPS (${accuracySuffix} < ${GPS_ACCURACY_THRESHOLD_METERS}m)`,
+        };
+      }
+      if (appleWatchAttached) {
+        return {
+          device: {
+            deviceId: 'apple-watch-companion',
+            deviceName: 'Apple Watch',
+            sourceType: 'apple_watch',
+            protocol: 'watch_connectivity',
+            sampleRateHz,
+          },
+          resolutionNote: `Auto → Apple Watch GPS (${accuracySuffix} < ${GPS_ACCURACY_THRESHOLD_METERS}m)`,
+        };
+      }
+      return {
+        device: {
+          deviceId: 'phone-local-gps',
+          deviceName: 'Phone GPS',
+          sourceType: 'phone',
+          protocol: 'device_gps',
+          sampleRateHz,
+        },
+        resolutionNote: `Auto → Phone GPS (${accuracySuffix} < ${GPS_ACCURACY_THRESHOLD_METERS}m)`,
+      };
+    }
+
+    // GPS signal is weak (>= 10m) or unavailable -> fallback to Bluetooth LE
+    if (connectedBleGnss) {
+      const reasonText =
+        gpsSignal?.reason === 'weak_accuracy'
+          ? `GPS weak: ${accuracySuffix} ≥ ${GPS_ACCURACY_THRESHOLD_METERS}m`
+          : gpsSignal?.reason === 'stale'
+            ? 'GPS signal lost'
+            : `awaiting GPS < ${GPS_ACCURACY_THRESHOLD_METERS}m`;
+      return {
+        device: {
+          deviceId: connectedBleGnss.deviceId,
+          deviceName: connectedBleGnss.deviceName,
+          sourceType: 'ble_gnss',
+          protocol: 'nmea_ble',
+          sampleRateHz,
+        },
+        resolutionNote: `Auto → Bluetooth LE Fallback (${connectedBleGnss.deviceName}; ${reasonText})`,
+      };
+    }
+    if (wearOsAttached) {
+      return {
+        device: {
+          deviceId: 'wearos-companion',
+          deviceName: 'Wear OS Watch',
+          sourceType: 'wear_os',
+          protocol: 'wearable_data_layer',
+          sampleRateHz,
+        },
+        resolutionNote: 'Auto → Wear OS Watch (GPS primary, BLE fallback ready)',
+      };
+    }
+    if (appleWatchAttached) {
+      return {
+        device: {
+          deviceId: 'apple-watch-companion',
+          deviceName: 'Apple Watch',
+          sourceType: 'apple_watch',
+          protocol: 'watch_connectivity',
+          sampleRateHz,
+        },
+        resolutionNote: 'Auto → Apple Watch (GPS primary, BLE fallback ready)',
+      };
+    }
+    return {
+      device: {
+        deviceId: 'phone-local-gps',
+        deviceName: 'Phone GPS',
+        sourceType: 'phone',
+        protocol: 'device_gps',
+        sampleRateHz,
+      },
+      resolutionNote:
+        gpsSignal && !gpsSignal.strong && gpsSignal.reason === 'weak_accuracy'
+          ? `Auto → GPS weak (${accuracySuffix} ≥ ${GPS_ACCURACY_THRESHOLD_METERS}m; pair BLE for fallback)`
+          : `Auto → Phone GPS (< ${GPS_ACCURACY_THRESHOLD_METERS}m primary, Bluetooth LE fallback)`,
+    };
+  }
+
+  if (preference === 'ble_gnss') {
+    return {
+      device: {
+        deviceId: connectedBleGnss?.deviceId ?? 'ble-gnss-unpaired',
+        deviceName: connectedBleGnss?.deviceName ?? 'Bluetooth GNSS Receiver',
+        sourceType: 'ble_gnss',
+        protocol: 'nmea_ble',
+        sampleRateHz,
+      },
+      resolutionNote: connectedBleGnss
+        ? `Manual → ${connectedBleGnss.deviceName}`
+        : 'Manual → Bluetooth GNSS (pair in Devices tab)',
+    };
+  }
+
+  if (preference === 'wear_os') {
+    return {
+      device: {
+        deviceId: 'wearos-companion',
+        deviceName: 'Wear OS Watch',
+        sourceType: 'wear_os',
+        protocol: 'wearable_data_layer',
+        sampleRateHz,
+      },
+      resolutionNote: 'Manual → Wear OS Watch',
+    };
+  }
+
+  if (preference === 'apple_watch') {
+    return {
+      device: {
+        deviceId: 'apple-watch-companion',
+        deviceName: 'Apple Watch',
+        sourceType: 'apple_watch',
+        protocol: 'watch_connectivity',
+        sampleRateHz,
+      },
+      resolutionNote: 'Manual → Apple Watch',
+    };
+  }
+
+  return {
+    device: {
+      deviceId: 'phone-local-gps',
+      deviceName: 'Phone GPS',
+      sourceType: 'phone',
+      protocol: 'device_gps',
+      sampleRateHz,
+    },
+    resolutionNote: 'Manual → Phone GPS',
+  };
+}
+
+/**
+ * Validates YYYY-MM-DD format and ensures it represents an actual calendar date.
+ */
+export function parseDateOfBirth(dob: string): { year: number; month: number; day: number } | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dob.trim());
+  if (!match) return null;
+  const year = Number.parseInt(match[1], 10);
+  const month = Number.parseInt(match[2], 10);
+  const day = Number.parseInt(match[3], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return { year, month, day };
+}
+
+export function calculateAgeYears(dob: string, now: Date = new Date()): number | null {
+  const parsed = parseDateOfBirth(dob);
+  if (!parsed) return null;
+  const currentYear = now.getUTCFullYear();
+  const currentMonth = now.getUTCMonth() + 1;
+  const currentDay = now.getUTCDate();
+
+  let age = currentYear - parsed.year;
+  if (
+    currentMonth < parsed.month ||
+    (currentMonth === parsed.month && currentDay < parsed.day)
+  ) {
+    age -= 1;
+  }
+  return age;
+}
+
+export function isAtLeastAge(
+  dob: string,
+  minAge: number = MINIMUM_USER_AGE_YEARS,
+  now: Date = new Date(),
+): boolean {
+  const age = calculateAgeYears(dob, now);
+  return age !== null && age >= minAge && age <= 130;
+}
+
+export function formatSourceLabel(sourceType: DeviceSourceType): string {
+  switch (sourceType) {
+    case 'wear_os':
+      return 'Wear OS Watch';
+    case 'apple_watch':
+      return 'Apple Watch';
+    case 'ble_gnss':
+    case 'ble_gps':
+      return 'Bluetooth GNSS (NMEA)';
+    case 'mqtt_tracker':
+      return 'MQTT Tracker';
+    case 'phone':
+      return 'Phone GPS';
+    case 'simulator':
+      return 'GPS Simulator';
+  }
+}
+
+export const ANONYMOUS_TRACKER_USER_PREFIX = 'tracker:';
+
+export function toAnonymousTrackerUserId(trackerId: string): string {
+  return `${ANONYMOUS_TRACKER_USER_PREFIX}${trackerId.trim()}`;
+}
+
+export function isAnonymousTrackerUserId(userId?: string | null): boolean {
+  return Boolean(userId && userId.startsWith(ANONYMOUS_TRACKER_USER_PREFIX));
+}
+
+export function parseAnonymousTrackerId(userId?: string | null): string | null {
+  if (!userId || !userId.startsWith(ANONYMOUS_TRACKER_USER_PREFIX)) return null;
+  const parsed = userId.slice(ANONYMOUS_TRACKER_USER_PREFIX.length).trim();
+  return parsed || null;
+}
+
+/**
+ * Checks whether `userId` is eligible to claim anonymous tracker `trackerId` in `session`.
+ * A user can only claim an unclaimed tracker if they are NOT already a participant
+ * and have NOT already claimed another tracker in this event.
+ */
+export function canUserClaimTracker(
+  session: TrackingSession,
+  userId: string,
+  trackerId: string,
+): { allowed: boolean; reason?: string } {
+  const claim = session.trackerClaims?.[trackerId];
+  if (claim?.claimedByUserId) {
+    return { allowed: false, reason: 'This tracker has already been claimed.' };
+  }
+  if (session.participantIds.includes(userId)) {
+    return {
+      allowed: false,
+      reason: 'You are already a participant in this event.',
+    };
+  }
+  const alreadyClaimedOther = Object.values(session.trackerClaims ?? {}).some(
+    (c) => c.claimedByUserId === userId,
+  );
+  if (alreadyClaimedOther) {
+    return {
+      allowed: false,
+      reason: 'You have already claimed a tracker for this event.',
+    };
+  }
+  return { allowed: true };
+}
+
+export type MapLayerMode = 'positions' | 'track' | 'heatmap';
+
+export const MAX_MAPPED_USERS = 10;
+export const MAX_LIVE_POSITION_USERS = 20;
+export const DEFAULT_SPEED_WINDOW_SECONDS = 3;
+export const SPEED_WINDOW_OPTIONS: ReadonlyArray<number> = [3, 5, 10, 30, 60];
+
+export const TRACK_COLORS: ReadonlyArray<string> = [
+  '#38bdf8', // sky
+  '#34d399', // emerald
+  '#f59e0b', // amber
+  '#f472b6', // pink
+  '#a78bfa', // violet
+  '#fb7185', // rose
+  '#22d3ee', // cyan
+  '#a3e635', // lime
+  '#fb923c', // orange
+  '#e879f9', // fuchsia
+  '#60a5fa', // blue
+  '#2dd4bf', // teal
+  '#facc15', // yellow
+  '#c084fc', // purple
+  '#f87171', // red
+  '#4ade80', // green
+  '#818cf8', // indigo
+  '#fda4af', // soft rose
+  '#67e8f9', // light cyan
+  '#fdba74', // soft orange
+];
+
+/**
+ * Selects up to `maxUsers` (default 20) participants for the Live Positions map layer:
+ * 1) The intersection of all participants and the active user's followed users first.
+ * 2) Remaining participants ordered by their primary `userId` (effectively random),
+ *    capped at `maxUsers`.
+ */
+export function selectPrioritizedLiveParticipants<T extends { userId: string }>(
+  items: T[],
+  followingUserIds: string[],
+  maxUsers: number = MAX_LIVE_POSITION_USERS,
+): T[] {
+  const followingSet = new Set(followingUserIds);
+  const followed = items
+    .filter((item) => followingSet.has(item.userId))
+    .sort((a, b) => a.userId.localeCompare(b.userId));
+  const remaining = items
+    .filter((item) => !followingSet.has(item.userId))
+    .sort((a, b) => a.userId.localeCompare(b.userId));
+  return [...followed, ...remaining].slice(0, maxUsers);
+}
+
+export interface SpeedWindowRow {
+  recordedAt: string;
+  offsetSeconds: number;
+  speedMetersPerSec: number;
+  headingDegrees: number | null;
+  compassCardinal: string;
+  latitude: number;
+  longitude: number;
+}
+
+export interface SpeedWindowSummary {
+  windowSeconds: number;
+  rows: SpeedWindowRow[];
+  currentSpeedMetersPerSec: number;
+  averageSpeedMetersPerSec: number;
+  maxSpeedMetersPerSec: number;
+  currentHeadingDegrees: number | null;
+  currentCompassCardinal: string;
+}
+
+export interface HeatmapCell {
+  latitude: number;
+  longitude: number;
+  count: number;
+  intensity: number; // 0..1 normalized brightness
+  userIds: string[];
+}
+
+const EARTH_RADIUS_METERS = 6371000;
+
+export function haversineDistanceMeters(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return EARTH_RADIUS_METERS * c;
+}
+
+/**
+ * Computes initial forward compass azimuth in degrees (0 = North, 90 = East, 180 = South, 270 = West).
+ */
+export function computeCompassBearingDegrees(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number,
+): number | null {
+  if (Math.abs(lat2 - lat1) < 1e-9 && Math.abs(lon2 - lon1) < 1e-9) {
+    return null;
+  }
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const phi1 = toRad(lat1);
+  const phi2 = toRad(lat2);
+  const dLambda = toRad(lon2 - lon1);
+
+  const y = Math.sin(dLambda) * Math.cos(phi2);
+  const x =
+    Math.cos(phi1) * Math.sin(phi2) -
+    Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+  const theta = Math.atan2(y, x);
+  return ((theta * 180) / Math.PI + 360) % 360;
+}
+
+export function degreesToCompassCardinal(degrees: number | null): string {
+  if (degrees === null || !Number.isFinite(degrees)) return '--';
+  const normalized = ((degrees % 360) + 360) % 360;
+  const dirs = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const idx = Math.round(normalized / 45) % 8;
+  return dirs[idx];
+}
+
+/**
+ * Computes speed and compass direction telemetry over the trailing `windowSeconds`
+ * ending at `cursorTimestampMs` (defaults to 3 seconds). Derives speed and bearing
+ * from consecutive GPS coordinates whenever explicit device values are absent.
+ */
+export function computeSpeedWindow(
+  samples: PositionHistorySample[],
+  cursorTimestampMs: number | null,
+  windowSeconds: number = DEFAULT_SPEED_WINDOW_SECONDS,
+): SpeedWindowSummary {
+  const safeWindow = Math.max(1, Math.min(300, Math.round(windowSeconds)));
+  if (samples.length === 0) {
+    return {
+      windowSeconds: safeWindow,
+      rows: [],
+      currentSpeedMetersPerSec: 0,
+      averageSpeedMetersPerSec: 0,
+      maxSpeedMetersPerSec: 0,
+      currentHeadingDegrees: null,
+      currentCompassCardinal: '--',
+    };
+  }
+
+  const times = samples.map((s) => new Date(s.recordedAt).getTime());
+  const effectiveCursorMs =
+    cursorTimestampMs !== null ? cursorTimestampMs : times[times.length - 1];
+  const windowStartMs = effectiveCursorMs - safeWindow * 1000;
+
+  let endIdx = -1;
+  for (let i = 0; i < samples.length; i += 1) {
+    if (times[i] <= effectiveCursorMs) {
+      endIdx = i;
+    } else {
+      break;
+    }
+  }
+  if (endIdx < 0) endIdx = 0;
+
+  const rows: SpeedWindowRow[] = [];
+  for (let i = 0; i <= endIdx; i += 1) {
+    const t = times[i];
+    if (t < windowStartMs && i !== endIdx) continue;
+
+    const sample = samples[i];
+    const [lon, lat] = sample.location.coordinates;
+    const prev = i > 0 ? samples[i - 1] : null;
+    const prevTime = i > 0 ? times[i - 1] : null;
+
+    let speed = sample.speedMetersPerSec;
+    let heading: number | null =
+      sample.headingDegrees !== undefined && Number.isFinite(sample.headingDegrees)
+        ? ((sample.headingDegrees % 360) + 360) % 360
+        : null;
+
+    if (prev && prevTime !== null) {
+      const [pLon, pLat] = prev.location.coordinates;
+      const dtSec = (t - prevTime) / 1000;
+      if (speed === undefined || !Number.isFinite(speed)) {
+        if (dtSec > 0.01) {
+          const dist = haversineDistanceMeters(pLat, pLon, lat, lon);
+          speed = dist / dtSec;
+        } else {
+          speed = 0;
+        }
+      }
+      if (heading === null) {
+        heading = computeCompassBearingDegrees(pLat, pLon, lat, lon);
+      }
+    }
+
+    const finalSpeed =
+      speed !== undefined && Number.isFinite(speed) && speed >= 0 ? speed : 0;
+
+    rows.push({
+      recordedAt: sample.recordedAt,
+      offsetSeconds: Math.round(((t - effectiveCursorMs) / 1000) * 10) / 10,
+      speedMetersPerSec: Math.round(finalSpeed * 100) / 100,
+      headingDegrees: heading !== null ? Math.round(heading) : null,
+      compassCardinal: degreesToCompassCardinal(heading),
+      latitude: lat,
+      longitude: lon,
+    });
+  }
+
+  const latestRow = rows[rows.length - 1];
+  const speeds = rows.map((r) => r.speedMetersPerSec);
+  const sum = speeds.reduce((acc, s) => acc + s, 0);
+  const maxSpeed = speeds.length > 0 ? Math.max(...speeds) : 0;
+  const avgSpeed = speeds.length > 0 ? sum / speeds.length : 0;
+
+  let currentHeading = latestRow?.headingDegrees ?? null;
+  if (currentHeading === null) {
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (rows[i].headingDegrees !== null) {
+        currentHeading = rows[i].headingDegrees;
+        break;
+      }
+    }
+  }
+
+  return {
+    windowSeconds: safeWindow,
+    rows,
+    currentSpeedMetersPerSec: latestRow?.speedMetersPerSec ?? 0,
+    averageSpeedMetersPerSec: Math.round(avgSpeed * 100) / 100,
+    maxSpeedMetersPerSec: Math.round(maxSpeed * 100) / 100,
+    currentHeadingDegrees: currentHeading,
+    currentCompassCardinal: degreesToCompassCardinal(currentHeading),
+  };
+}
+
+/**
+ * Aggregates all coordinates from visible tracks (capped at MAX_MAPPED_USERS) into
+ * spatial density cells so frequently visited points render brighter on the heat graph.
+ */
+export function buildTrackHeatmapCells(
+  tracks: SessionParticipantTrack[],
+  cellSizeMeters = 10,
+): HeatmapCell[] {
+  const cappedTracks = tracks.slice(0, MAX_MAPPED_USERS);
+  const metersPerDegLat = 111320;
+  const latStep = cellSizeMeters / metersPerDegLat;
+
+  const buckets = new Map<
+    string,
+    { latSum: number; lonSum: number; count: number; userIds: Set<string> }
+  >();
+
+  for (const track of cappedTracks) {
+    for (const sample of track.samples) {
+      const [lon, lat] = sample.location.coordinates;
+      const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+      const lonStep = cellSizeMeters / (metersPerDegLat * cosLat);
+
+      const latIdx = Math.floor(lat / latStep);
+      const lonIdx = Math.floor(lon / lonStep);
+      const key = `${latIdx}:${lonIdx}`;
+
+      let bucket = buckets.get(key);
+      if (!bucket) {
+        bucket = { latSum: 0, lonSum: 0, count: 0, userIds: new Set() };
+        buckets.set(key, bucket);
+      }
+      bucket.latSum += lat;
+      bucket.lonSum += lon;
+      bucket.count += 1;
+      bucket.userIds.add(track.userId);
+    }
+  }
+
+  let maxCount = 1;
+  for (const b of buckets.values()) {
+    if (b.count > maxCount) maxCount = b.count;
+  }
+
+  const cells: HeatmapCell[] = [];
+  for (const b of buckets.values()) {
+    // Logarithmic brightness curve makes frequently revisited points glow clearly brighter
+    const intensity =
+      maxCount <= 1
+        ? 0.55
+        : Math.min(1, 0.25 + 0.75 * (Math.log1p(b.count) / Math.log1p(maxCount)));
+    cells.push({
+      latitude: b.latSum / b.count,
+      longitude: b.lonSum / b.count,
+      count: b.count,
+      intensity: Math.round(intensity * 1000) / 1000,
+      userIds: Array.from(b.userIds),
+    });
+  }
+
+  // Sort coolest to hottest so brighter hot spots paint on top
+  cells.sort((a, b) => a.intensity - b.intensity);
+  return cells;
+}
+
+/**
+ * Maps a 0..1 heatmap intensity into a bright thermal RGBA palette
+ * (cool deep cyan -> emerald -> bright yellow -> glowing orange-white core).
+ */
+export function heatmapIntensityToColor(intensity: number): {
+  stroke: string;
+  fill: string;
+  core: string;
+} {
+  const t = Math.min(1, Math.max(0, intensity));
+  if (t < 0.35) {
+    return {
+      stroke: 'rgba(56, 189, 248, 0.45)',
+      fill: 'rgba(14, 165, 233, 0.28)',
+      core: 'rgba(125, 211, 252, 0.55)',
+    };
+  }
+  if (t < 0.65) {
+    return {
+      stroke: 'rgba(52, 211, 153, 0.6)',
+      fill: 'rgba(16, 185, 129, 0.38)',
+      core: 'rgba(167, 243, 208, 0.72)',
+    };
+  }
+  if (t < 0.85) {
+    return {
+      stroke: 'rgba(250, 204, 21, 0.75)',
+      fill: 'rgba(245, 158, 11, 0.5)',
+      core: 'rgba(254, 240, 138, 0.88)',
+    };
+  }
+  return {
+    stroke: 'rgba(251, 146, 60, 0.9)',
+    fill: 'rgba(249, 115, 22, 0.62)',
+    core: 'rgba(255, 251, 235, 0.96)',
+  };
+}
+
+export interface UpstreamTlsPolicyInput {
+  url: string;
+  productionMode: boolean;
+  caCertPath?: string;
+}
+
+export interface UpstreamTlsPolicy {
+  url: string;
+  protocol: string;
+  isTls: boolean;
+  productionMode: boolean;
+  rejectUnauthorized: boolean;
+  caCertPath?: string;
+}
+
+/**
+ * Resolves the TLS verification policy for central-receiver / MQTT-bridge
+ * connections to the upstream Tracker backend:
+ * - In production mode (`PRODUCTION_MODE=true`): requires a TLS endpoint (`wss:` / `mqtts:` / `https:`)
+ *   and strict certificate validation (`rejectUnauthorized: true`).
+ * - Outside production (`PRODUCTION_MODE=false`): allows untrusted/self-signed
+ *   certificates (`rejectUnauthorized: false`) while still supporting custom CA certs.
+ */
+export function resolveUpstreamTlsPolicy(
+  input: UpstreamTlsPolicyInput,
+): UpstreamTlsPolicy {
+  const trimmed = input.url.trim();
+  const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\//.exec(trimmed);
+  if (!match) {
+    throw new Error(`Invalid upstream URL "${input.url}".`);
+  }
+  const protocol = `${match[1].toLowerCase()}:`;
+  const isTls =
+    protocol === 'wss:' || protocol === 'mqtts:' || protocol === 'https:';
+
+  if (input.productionMode && !isTls) {
+    throw new Error(
+      `PRODUCTION_MODE requires a TLS upstream URL (wss:// or mqtts://), got "${input.url}".`,
+    );
+  }
+
+  return {
+    url: trimmed,
+    protocol,
+    isTls,
+    productionMode: input.productionMode,
+    rejectUnauthorized: input.productionMode,
+    caCertPath: input.caCertPath?.trim() || undefined,
+  };
+}
+
+export * from './kalman.js';
+export * from './checksum.js';

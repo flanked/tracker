@@ -1,0 +1,27 @@
+[Unit]
+Description=Tracking Backend API, WebSocket & MQTT Server
+After=network-online.target mongod.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tracking
+# Set PRODUCTION_MODE=true in production deployments; false in development.
+Environment="NODE_ENV=production"
+Environment="PRODUCTION_MODE=true"
+Environment="PORT=8080"
+Environment="MQTT_PORT=1883"
+Environment="HOST=0.0.0.0"
+Environment="PUBLIC_WEB_URL=https://tracker.example.com"
+Environment="MONGODB_URI=mongodb://172.28.0.10:27017/tracking"
+Environment="MONGODB_DB=tracking"
+Environment="NODE_EXTRA_CA_CERTS=/etc/tracking-ca/ca.crt"
+EnvironmentFile=-/etc/tracking/backend.env
+ExecStart=/usr/bin/node /opt/tracking/backend/dist/index.js
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

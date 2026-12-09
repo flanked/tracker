@@ -1,0 +1,2311 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AppState,
+  Linking,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  View,
+} from 'react-native';
+import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
+import { StatusBar } from 'expo-status-bar';
+import {
+  computeTrackDatasetChecksum,
+  filterSessionsByScope,
+  getPastSessionsOrdered,
+  getUpcomingSessionsOrdered,
+  getUserInitials,
+  GpsKalmanInterpolator,
+  IMU_FUSION_TARGET_HZ,
+  isSessionEnded,
+  isUserPartOfSession,
+  KALMAN_INTERPOLATION_TARGET_HZ,
+  resolveActiveTrackingDevice,
+  resolveEffectiveUpdateRate,
+  shouldUseKalmanInterpolation,
+  WATCH_NATIVE_GPS_MAX_RATE_HZ,
+  type ActiveDeviceMetadata,
+  type ActivityType,
+  type DeviceProfile,
+  type DeviceProfileWithTokenResponse,
+  type DeviceSourceType,
+  type FollowedUserEventsResponse,
+  type InviteFriendResponse,
+  type PreferredTrackingDevice,
+  type RegisterRequest,
+  type RevokeDeviceTokenResponse,
+  type SessionDetailResponse,
+  type SessionFilterScope,
+  type SocialUserSummary,
+  type TelemetryIngestPayload,
+  type TrackingRateMode,
+  type TrackingSession,
+  type UpdateProfileRequest,
+  type UpdateSessionRequest,
+  type UserProfile,
+} from '@tracking/shared';
+import {
+  DEFAULT_ENDPOINT_CONFIG,
+  DEV_AUTO_LOGIN_CONFIG,
+  type EndpointConfig,
+} from './src/config/env';
+import {
+  BleGpsService,
+  type DiscoveredBleDevice,
+} from './src/services/bleGpsService';
+import {
+  GpsBleFallbackController,
+  type SignalFallbackStatus,
+} from './src/services/gpsBleFallbackController';
+import {
+  isWearOsNativeBridgeAvailable,
+  sendResponseToWearOsWatch,
+  subscribeWearOsRelay,
+  syncScheduleToWearOsWatch,
+} from './src/services/wearOsBridge';
+import { ImuSensorService } from './src/services/imuSensorService';
+import {
+  isAppleWatchBridgeAvailable,
+  subscribeAppleWatchRelay,
+} from './src/services/appleWatchBridge';
+import { PhoneLocationService } from './src/services/phoneLocationService';
+import {
+  appendLocalSamples,
+  getPendingCompletedLocalSessions,
+  loadLocalSamples,
+  loadLocalSessions,
+  loadStoredAuth,
+  promoteLocalSessionToRemote,
+  removeLocalSession,
+  saveLocalSession,
+  saveStoredAuth,
+  updateLocalSyncMeta,
+} from './src/services/localSessionStore';
+import {
+  dispatchEventNotification,
+  isAppBackgrounded,
+  notifyEventEnded,
+  notifyEventStarting,
+  subscribeEventNotifications,
+  type EventNotificationRecord,
+} from './src/services/eventNotificationService';
+import { TrackingClient } from './src/services/trackingClient';
+import { LoginPanel } from './src/components/LoginPanel';
+import { TrackControlPanel } from './src/components/TrackControlPanel';
+import { UpcomingEventsPanel } from './src/components/UpcomingEventsPanel';
+import { SessionMapPanel } from './src/components/SessionMapPanel';
+import { DeviceScannerPanel } from './src/components/DeviceScannerPanel';
+import { SettingsPanel } from './src/components/SettingsPanel';
+import { ProfileSettingsModal } from './src/components/ProfileSettingsModal';
+import { EditEventModal } from './src/components/EditEventModal';
+import { FollowedUserEventsModal } from './src/components/FollowedUserEventsModal';
+
+type TabKey = 'map' | 'upcoming' | 'track' | 'devices' | 'settings';
+
+function parseInviteToken(rawUrlOrToken: string): string | null {
+  const trimmed = rawUrlOrToken.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/\/join\/([^/?#]+)/);
+  if (match) return decodeURIComponent(match[1]);
+  return trimmed;
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<TabKey>('map');
+  const [config, setConfig] = useState<EndpointConfig>(DEFAULT_ENDPOINT_CONFIG);
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [rememberedSession, setRememberedSession] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [showServerSetupOnAuth, setShowServerSetupOnAuth] = useState(false);
+  const [pendingInviteToken, setPendingInviteToken] = useState<string | null>(null);
+  const authTokenRef = useRef<string | null>(null);
+  const authBootstrappedRef = useRef(false);
+
+  const [wsConnected, setWsConnected] = useState(false);
+  const [healthStatus, setHealthStatus] = useState('Not checked');
+
+  const [profileModalOpen, setProfileModalOpen] = useState(false);
+  const [editingSession, setEditingSession] = useState<TrackingSession | null>(
+    null,
+  );
+  const [sessionFilterScope, setSessionFilterScope] =
+    useState<SessionFilterScope>('all');
+  const [followedModalVisible, setFollowedModalVisible] = useState(false);
+  const [followedUserEvents, setFollowedUserEvents] =
+    useState<FollowedUserEventsResponse | null>(null);
+  const [followedEventsLoading, setFollowedEventsLoading] = useState(false);
+  const [followedEventsError, setFollowedEventsError] = useState<string | null>(
+    null,
+  );
+  const [simulatorOverride, setSimulatorOverride] = useState(false);
+  const [manualSourceOverride, setManualSourceOverride] =
+    useState<PreferredTrackingDevice | null>(null);
+  const [wearOsAttached, setWearOsAttached] = useState(() =>
+    isWearOsNativeBridgeAvailable(),
+  );
+  const [appleWatchAttached, setAppleWatchAttached] = useState(() =>
+    isAppleWatchBridgeAvailable(),
+  );
+
+  const [sessions, setSessions] = useState<TrackingSession[]>([]);
+  const [following, setFollowing] = useState<SocialUserSummary[]>([]);
+  const [followers, setFollowers] = useState<SocialUserSummary[]>([]);
+  const [deviceProfiles, setDeviceProfiles] = useState<DeviceProfile[]>([]);
+  const [activeSession, setActiveSession] = useState<TrackingSession | null>(null);
+  const [trackingRateMode, setTrackingRateMode] =
+    useState<TrackingRateMode>('normal_low_frequency');
+  const [pendingUploadCount, setPendingUploadCount] = useState(0);
+  const [syncStatusMessage, setSyncStatusMessage] = useState<string | null>(null);
+  const [eventBanner, setEventBanner] = useState<EventNotificationRecord | null>(
+    null,
+  );
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [sessionDetail, setSessionDetail] = useState<SessionDetailResponse | null>(null);
+  const [isLiveMode, setIsLiveMode] = useState(false);
+  const [localSampleCount, setLocalSampleCount] = useState(0);
+  const [lastSample, setLastSample] = useState<TelemetryIngestPayload | null>(null);
+
+  const [scanning, setScanning] = useState(false);
+  const [discoveredDevices, setDiscoveredDevices] = useState<DiscoveredBleDevice[]>([]);
+  const [connectedBleDevice, setConnectedBleDevice] = useState<{
+    deviceId: string;
+    deviceName: string;
+  } | null>(null);
+  const [bleError, setBleError] = useState<string | null>(null);
+  const fallbackCtrlRef = useRef<GpsBleFallbackController>(
+    new GpsBleFallbackController(),
+  );
+  const lastFallbackScanMsRef = useRef<number>(0);
+  const [signalStatus, setSignalStatus] = useState<SignalFallbackStatus>(() =>
+    fallbackCtrlRef.current.evaluateStatus(),
+  );
+
+  const connectedBleId = connectedBleDevice?.deviceId ?? null;
+
+  useEffect(() => {
+    const forceBle =
+      manualSourceOverride === 'ble_gnss' ||
+      (!manualSourceOverride && user?.preferredTrackingDevice === 'ble_gnss');
+    fallbackCtrlRef.current.setForceBleOnly(forceBle);
+    const next = fallbackCtrlRef.current.setBleConnected(Boolean(connectedBleDevice));
+    setSignalStatus(next);
+  }, [connectedBleDevice, manualSourceOverride, user?.preferredTrackingDevice]);
+
+  const resolvedTracking = useMemo(() => {
+    const ratePref = user?.preferredUpdateRate ?? 'auto';
+    if (simulatorOverride) {
+      const rateInfo = resolveEffectiveUpdateRate(ratePref, 'simulator');
+      return {
+        device: {
+          deviceId: 'sim-ble-gnss-01',
+          deviceName: 'Sim BLE GNSS (NMEA)',
+          sourceType: 'simulator' as const,
+          protocol: 'simulator' as const,
+          sampleRateHz: rateInfo.sampleRateHz,
+        },
+        resolutionNote: 'Manual → GPS Simulator',
+        sampleRateHz: rateInfo.sampleRateHz,
+        sensorRateHz: rateInfo.sensorRateHz,
+        kalmanInterpolationEnabled: rateInfo.kalmanInterpolationEnabled,
+        rateResolutionNote: rateInfo.rateNote,
+      };
+    }
+
+    const preference: PreferredTrackingDevice =
+      manualSourceOverride ?? user?.preferredTrackingDevice ?? 'auto';
+    const base = resolveActiveTrackingDevice({
+      preference,
+      sampleRateHz: 1,
+      connectedBleGnss: connectedBleDevice,
+      wearOsAttached,
+      appleWatchAttached,
+      gpsSignal: signalStatus.gpsEvaluation,
+    });
+    const rateInfo = resolveEffectiveUpdateRate(ratePref, base.device.sourceType);
+    return {
+      device: {
+        ...base.device,
+        sampleRateHz: rateInfo.sampleRateHz,
+      },
+      resolutionNote: base.resolutionNote,
+      sampleRateHz: rateInfo.sampleRateHz,
+      sensorRateHz: rateInfo.sensorRateHz,
+      kalmanInterpolationEnabled: rateInfo.kalmanInterpolationEnabled,
+      rateResolutionNote: rateInfo.rateNote,
+    };
+  }, [
+    simulatorOverride,
+    manualSourceOverride,
+    user?.preferredTrackingDevice,
+    user?.preferredUpdateRate,
+    connectedBleDevice,
+    wearOsAttached,
+    appleWatchAttached,
+    signalStatus.gpsEvaluation,
+  ]);
+
+  const activeDevice: ActiveDeviceMetadata = resolvedTracking.device;
+  const deviceResolutionNote = resolvedTracking.resolutionNote;
+  const sampleRateHz = resolvedTracking.sampleRateHz;
+  const sensorRateHz = resolvedTracking.sensorRateHz;
+  const kalmanInterpolationEnabled = resolvedTracking.kalmanInterpolationEnabled;
+  const rateResolutionNote = resolvedTracking.rateResolutionNote;
+
+  const kalmanInterpolatorRef = useRef<GpsKalmanInterpolator>(
+    new GpsKalmanInterpolator({ targetRateHz: KALMAN_INTERPOLATION_TARGET_HZ }),
+  );
+  const targetRateHzRef = useRef<number>(sampleRateHz);
+  targetRateHzRef.current = sampleRateHz;
+
+  const clientRef = useRef<TrackingClient>(new TrackingClient(DEFAULT_ENDPOINT_CONFIG));
+  const bleRef = useRef<BleGpsService>(new BleGpsService());
+  const phoneLocRef = useRef<PhoneLocationService>(new PhoneLocationService());
+  const imuRef = useRef<ImuSensorService>(new ImuSensorService());
+  const activeSessionRef = useRef<TrackingSession | null>(null);
+  const sessionsRef = useRef<TrackingSession[]>([]);
+  const selectedSessionIdRef = useRef<string | null>(null);
+  const isLiveModeRef = useRef<boolean>(false);
+  const userRef = useRef<UserProfile | null>(null);
+  const batchQueueRef = useRef<TelemetryIngestPayload[]>([]);
+  const syncInFlightRef = useRef(false);
+  const handledScheduleStartsRef = useRef<Set<string>>(new Set());
+  const uploadedSampleCountRef = useRef<Record<string, number>>({});
+
+  activeSessionRef.current = activeSession;
+  sessionsRef.current = sessions;
+  selectedSessionIdRef.current = selectedSessionId;
+  isLiveModeRef.current = isLiveMode;
+  userRef.current = user;
+
+  useEffect(() => {
+    return subscribeEventNotifications((record) => {
+      setEventBanner(record);
+    });
+  }, []);
+
+  // Capture deep links like tracking://join/<token> or https://.../join/<token>
+  useEffect(() => {
+    Linking.getInitialURL().then((url) => {
+      if (url) {
+        const tok = parseInviteToken(url);
+        if (tok && url.includes('/join/')) setPendingInviteToken(tok);
+      }
+    });
+    const sub = Linking.addEventListener('url', ({ url }) => {
+      const tok = parseInviteToken(url);
+      if (tok && url.includes('/join/')) setPendingInviteToken(tok);
+    });
+    return () => sub.remove();
+  }, []);
+
+  const refreshSocial = useCallback(async () => {
+    try {
+      const [nextFollowing, nextFollowers] = await Promise.all([
+        clientRef.current.listFollowing(),
+        clientRef.current.listFollowers(),
+      ]);
+      setFollowing(nextFollowing);
+      setFollowers(nextFollowers);
+    } catch {
+      // Offline or unauthenticated
+    }
+  }, []);
+
+  const refreshPendingUploadCount = useCallback(async () => {
+    const pending = await getPendingCompletedLocalSessions();
+    setPendingUploadCount(pending.length);
+    return pending;
+  }, []);
+
+  const refreshSessions = useCallback(async () => {
+    const local = await loadLocalSessions();
+    try {
+      const remote = await clientRef.current.listSessions();
+      const mergedMap = new Map<string, TrackingSession>();
+      for (const s of [...remote, ...local]) {
+        if (!mergedMap.has(s.id)) mergedMap.set(s.id, s);
+      }
+      const list = Array.from(mergedMap.values()).sort(
+        (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+      );
+      setSessions(list);
+      setSelectedSessionId((prev) => prev ?? list[0]?.id ?? null);
+    } catch {
+      setSessions(local);
+      setSelectedSessionId((prev) => prev ?? local[0]?.id ?? null);
+    }
+    await refreshPendingUploadCount();
+  }, [refreshPendingUploadCount]);
+
+  /**
+   * Checks locally stored completed sessions (`status === 'stopped'`) that were not
+   * uploaded while offline and uploads them (and all their local GPS points) to the backend.
+   */
+  const syncPendingLocalSessions = useCallback(async () => {
+    if (syncInFlightRef.current || !authTokenRef.current) return;
+    const pending = await getPendingCompletedLocalSessions();
+    setPendingUploadCount(pending.length);
+    if (pending.length === 0) return;
+
+    syncInFlightRef.current = true;
+    setSyncStatusMessage(`Uploading ${pending.length} offline session(s)...`);
+    let uploadedSessions = 0;
+
+    try {
+      for (const item of pending) {
+        const { session, meta, samples } = item;
+        const payloads: TelemetryIngestPayload[] = samples.map((s) => ({
+          deviceId: s.deviceId,
+          deviceName: s.deviceName,
+          sourceType: s.sourceType,
+          protocol: s.protocol,
+          sessionId: session.id,
+          userId: s.userId,
+          userDisplayName: s.userDisplayName,
+          activityType: session.activityType,
+          entityId: s.entityId,
+          latitude: s.location.coordinates[1],
+          longitude: s.location.coordinates[0],
+          altitudeMeters: s.altitudeMeters,
+          accuracyMeters: s.accuracyMeters,
+          speedMetersPerSec: s.speedMetersPerSec,
+          headingDegrees: s.headingDegrees,
+          satellites: s.satellites,
+          hdop: s.hdop,
+          recordedAt: s.recordedAt,
+        }));
+
+        if (session.id.startsWith('local-')) {
+          const remote = await clientRef.current.createSession({
+            locationName: session.locationName,
+            activityType: session.activityType,
+            visibility: session.visibility,
+            inviteOnly: session.inviteOnly,
+            sampleRateHz: session.sampleRateHz,
+            deviceMetadata: session.deviceMetadata,
+            invitedEmails: session.invitedEmails,
+            startedAt: session.startedAt,
+            endedAt: session.endedAt ?? new Date().toISOString(),
+            scheduledStartAt: session.scheduledStartAt,
+            scheduledEndAt: session.scheduledEndAt,
+            status: 'finished',
+          });
+
+          for (let i = 0; i < payloads.length; i += 400) {
+            const chunk = payloads
+              .slice(i, i + 400)
+              .map((p) => ({ ...p, sessionId: remote.id }));
+            await clientRef.current.reconcileSessionTelemetry(
+              remote.id,
+              chunk,
+              i === 0,
+            );
+          }
+
+          const { checksum, sampleCount } = computeTrackDatasetChecksum(samples);
+          const verified = await clientRef.current.verifySessionChecksum(
+            remote.id,
+            checksum,
+            sampleCount,
+          );
+          const finalSession = verified.session ?? {
+            ...remote,
+            status: verified.matched ? 'completed' : 'finished',
+          };
+
+          await promoteLocalSessionToRemote(
+            session.id,
+            finalSession,
+            samples.length,
+          );
+          uploadedSessions += 1;
+        } else {
+          if (meta.pendingStop) {
+            await clientRef.current.stopSession(session.id).catch(() => {});
+          }
+
+          const { checksum, sampleCount } = computeTrackDatasetChecksum(samples);
+          let verified = await clientRef.current.verifySessionChecksum(
+            session.id,
+            checksum,
+            sampleCount,
+          );
+
+          if (!verified.matched) {
+            // Re-upload complete local dataset on checksum mismatch and re-verify
+            for (let i = 0; i < payloads.length; i += 400) {
+              const chunk = payloads.slice(i, i + 400);
+              await clientRef.current.reconcileSessionTelemetry(
+                session.id,
+                chunk,
+                i === 0,
+              );
+            }
+            verified = await clientRef.current.verifySessionChecksum(
+              session.id,
+              checksum,
+              sampleCount,
+            );
+          }
+
+          const finalSession: TrackingSession = verified.session ?? {
+            ...session,
+            status: verified.matched ? 'completed' : 'finished',
+          };
+          await saveLocalSession(finalSession, {
+            syncStatus: verified.matched ? 'synced' : 'pending_upload',
+            uploadedSampleCount: samples.length,
+            pendingStop: false,
+            lastError: verified.matched ? undefined : 'Checksum verification retry pending',
+          });
+          uploadedSessions += 1;
+        }
+      }
+
+      if (uploadedSessions > 0) {
+        setSyncStatusMessage(
+          `Synced ${uploadedSessions} offline session${uploadedSessions === 1 ? '' : 's'} to server.`,
+        );
+        await dispatchEventNotification({
+          kind: 'offline_synced',
+          sessionId: 'offline-sync',
+          title: 'Offline History Uploaded',
+          body: `Uploaded ${uploadedSessions} locally recorded session${uploadedSessions === 1 ? '' : 's'} to the backend.`,
+        });
+        await refreshSessions();
+      }
+    } catch (err) {
+      setSyncStatusMessage(
+        err instanceof Error
+          ? `Sync paused (offline): ${err.message}`
+          : 'Waiting for backend connectivity to upload local sessions.',
+      );
+    } finally {
+      syncInFlightRef.current = false;
+      await refreshPendingUploadCount();
+    }
+  }, [refreshPendingUploadCount, refreshSessions]);
+
+  const loadSelectedSessionDetail = useCallback(
+    async (sessionId: string) => {
+      try {
+        const detail = await clientRef.current.getSessionDetail(sessionId);
+        setSessionDetail(detail);
+      } catch {
+        const localSess = sessions.find((s) => s.id === sessionId);
+        const samples = await loadLocalSamples(sessionId);
+        if (localSess) {
+          const fallbackUser = userRef.current;
+          const firstName = fallbackUser?.firstName ?? localSess.ownerDisplayName;
+          const lastName = fallbackUser?.lastName ?? '';
+          setSessionDetail({
+            session: localSess,
+            participants: [
+              {
+                userId: localSess.ownerUserId,
+                firstName,
+                lastName,
+                displayName: localSess.ownerDisplayName,
+                email: localSess.ownerEmail,
+              },
+            ],
+            tracks: [
+              {
+                userId: localSess.ownerUserId,
+                firstName,
+                lastName,
+                displayName: localSess.ownerDisplayName,
+                deviceName: localSess.deviceMetadata.deviceName,
+                sourceType: localSess.deviceMetadata.sourceType,
+                samples,
+              },
+            ],
+          });
+        }
+      }
+    },
+    [sessions],
+  );
+
+  // Flush queued telemetry samples to backend at configured interval (100ms..1000ms)
+  useEffect(() => {
+    if (!activeSession) return;
+    const flushIntervalMs = Math.max(250, Math.round(1000 / Math.min(4, sampleRateHz)));
+    const timer = setInterval(() => {
+      const queued = batchQueueRef.current.splice(0, 100);
+      if (queued.length === 0) return;
+      if (activeSession.id.startsWith('local-')) {
+        // Offline-only session: samples are already persisted locally for upload on reconnect
+        return;
+      }
+      void clientRef.current
+        .ingestSessionBatch(activeSession.id, queued)
+        .then(() => {
+          const prevCount = uploadedSampleCountRef.current[activeSession.id] ?? 0;
+          const nextCount = prevCount + queued.length;
+          uploadedSampleCountRef.current[activeSession.id] = nextCount;
+          void updateLocalSyncMeta(activeSession.id, {
+            uploadedSampleCount: nextCount,
+          });
+        })
+        .catch(() => {
+          // Backend unreachable during event — mark pending upload so reconnect sync uploads local history
+          void updateLocalSyncMeta(activeSession.id, {
+            syncStatus: 'pending_upload',
+          });
+        });
+    }, flushIntervalMs);
+    return () => clearInterval(timer);
+  }, [activeSession, sampleRateHz]);
+
+  const handleIncomingFixes = useCallback(async (payloads: TelemetryIngestPayload[]) => {
+    const sess = activeSessionRef.current;
+    const currentUser = userRef.current;
+    if (!sess || payloads.length === 0) return;
+
+    const enrichedList: TelemetryIngestPayload[] = payloads.map((payload) => ({
+      ...payload,
+      sessionId: sess.id,
+      userId: currentUser?.id,
+      userDisplayName: currentUser?.displayName,
+      activityType: sess.activityType,
+      recordedAt: payload.recordedAt ?? new Date().toISOString(),
+    }));
+
+    const latestEnriched = enrichedList[enrichedList.length - 1];
+    setLastSample(latestEnriched);
+    const localSamples = await appendLocalSamples(sess.id, enrichedList);
+    setLocalSampleCount(localSamples.length);
+
+    // Update live map state immediately for smooth local feedback
+    setSessionDetail((prev) => {
+      if (!prev || prev.session.id !== sess.id) return prev;
+      const myKey = currentUser?.id ?? latestEnriched.deviceId;
+      const addedLocal = localSamples.slice(localSamples.length - enrichedList.length);
+      const idx = prev.tracks.findIndex((t) => t.userId === myKey);
+      const nextTracks = [...prev.tracks];
+      if (idx >= 0) {
+        nextTracks[idx] = {
+          ...nextTracks[idx],
+          samples: [...nextTracks[idx].samples, ...addedLocal],
+        };
+      } else {
+        const displayName =
+          currentUser?.displayName ?? latestEnriched.deviceName ?? 'Me';
+        nextTracks.push({
+          userId: myKey,
+          firstName: currentUser?.firstName ?? displayName,
+          lastName: currentUser?.lastName ?? '',
+          displayName,
+          deviceName: latestEnriched.deviceName,
+          sourceType: latestEnriched.sourceType,
+          samples: addedLocal,
+        });
+      }
+      return { ...prev, tracks: nextTracks };
+    });
+
+    batchQueueRef.current.push(...enrichedList);
+  }, []);
+
+  const handleIncomingFix = useCallback(
+    async (payload: TelemetryIngestPayload) => {
+      await handleIncomingFixes([payload]);
+    },
+    [handleIncomingFixes],
+  );
+
+  const handleBleFix = useCallback(
+    (payload: TelemetryIngestPayload) => {
+      // External Bluetooth GNSS is assumed capable of native 10 Hz reading — stream directly without Kalman interpolation
+      const { emit, status } = fallbackCtrlRef.current.handleBleFix(payload);
+      setSignalStatus(status);
+      if (emit) {
+        kalmanInterpolatorRef.current.reset();
+        void handleIncomingFix(emit);
+      }
+    },
+    [handleIncomingFix],
+  );
+
+  const triggerBleFallbackDiscovery = useCallback(() => {
+    const now = Date.now();
+    if (now - lastFallbackScanMsRef.current < 15_000) return;
+    lastFallbackScanMsRef.current = now;
+    void bleRef.current
+      .autoConnectBestAvailable(
+        (blePayload) => handleBleFix(blePayload),
+        (err) => setBleError(err),
+      )
+      .then((connected) => {
+        if (connected) {
+          setConnectedBleDevice(connected);
+          setBleError(null);
+        }
+      })
+      .catch(() => {
+        // No BLE receiver nearby; continue monitoring GPS for recovery < 10m
+      });
+  }, [handleBleFix]);
+
+  const handleGpsFix = useCallback(
+    (payload: TelemetryIngestPayload) => {
+      const { emit, status, shouldSeekBleFallback } =
+        fallbackCtrlRef.current.handleGpsFix(payload);
+      setSignalStatus(status);
+      if (shouldSeekBleFallback) {
+        triggerBleFallbackDiscovery();
+      }
+      if (emit) {
+        const targetHz = targetRateHzRef.current;
+        if (shouldUseKalmanInterpolation(emit.sourceType, targetHz)) {
+          kalmanInterpolatorRef.current.setTargetRateHz(targetHz);
+          const interpolatedBatch = kalmanInterpolatorRef.current.processFix(emit);
+          void handleIncomingFixes(interpolatedBatch);
+        } else {
+          void handleIncomingFix(emit);
+        }
+      }
+    },
+    [handleIncomingFix, handleIncomingFixes, triggerBleFallbackDiscovery],
+  );
+
+  const stopActiveInputStreams = useCallback((returnToLowFreq = true) => {
+    bleRef.current.stopSimulator();
+    imuRef.current.stop();
+    kalmanInterpolatorRef.current.reset();
+    if (returnToLowFreq) {
+      void phoneLocRef.current.enterNormalLowFrequencyMode();
+    } else {
+      phoneLocRef.current.stopWatching();
+    }
+    setTrackingRateMode('normal_low_frequency');
+  }, []);
+
+  // Watchdog while tracking: if GPS goes stale (> 5s without a strong < 10m fix),
+  // transition immediately to Bluetooth LE fallback (or scan for a BLE receiver).
+  useEffect(() => {
+    if (!activeSession) return;
+    const timer = setInterval(() => {
+      const next = fallbackCtrlRef.current.evaluateStatus(Date.now());
+      setSignalStatus(next);
+      if (next.mode === 'gps_weak_no_ble') {
+        triggerBleFallbackDiscovery();
+      }
+    }, 2000);
+    return () => clearInterval(timer);
+  }, [activeSession, triggerBleFallbackDiscovery]);
+
+  const startActiveInputStream = useCallback(
+    async (device: ActiveDeviceMetadata, rateHz: number) => {
+      phoneLocRef.current.stopWatching();
+      bleRef.current.stopSimulator();
+      imuRef.current.stop();
+      fallbackCtrlRef.current.reset();
+      kalmanInterpolatorRef.current.reset();
+      kalmanInterpolatorRef.current.setTargetRateHz(rateHz);
+      setTrackingRateMode('high_frequency');
+
+      if (device.sourceType === 'simulator') {
+        bleRef.current.startSimulator(
+          (payload) => void handleIncomingFix(payload),
+          rateHz,
+        );
+        return;
+      }
+
+      // Start 10 Hz IMU sensor fusion whenever Kalman interpolation is active
+      // (Wear OS, Apple Watch, or Phone GPS at > 1 Hz)
+      if (shouldUseKalmanInterpolation(device.sourceType, rateHz)) {
+        void imuRef.current.start(IMU_FUSION_TARGET_HZ, (imuSample) => {
+          kalmanInterpolatorRef.current.addImuSample(imuSample);
+        });
+      }
+
+      // Always monitor GPS when not in simulator mode so we use GPS whenever
+      // accuracy is better than 10m and automatically fall back to Bluetooth LE when weak.
+      // Wear OS, Apple Watch, and Phone GPS sample GPS at 1 Hz and interpolate to 10 Hz
+      // via our IMU-fused Kalman filter; external Bluetooth GNSS streams natively at 10 Hz.
+      if (device.sourceType === 'wear_os' || device.sourceType === 'apple_watch') {
+        try {
+          await phoneLocRef.current.startWatching(
+            WATCH_NATIVE_GPS_MAX_RATE_HZ,
+            (payload) => {
+              handleGpsFix({
+                ...payload,
+                sourceType: device.sourceType,
+                deviceId: device.deviceId,
+                deviceName: device.deviceName,
+                protocol: device.protocol,
+              });
+            },
+          );
+        } catch {
+          // Watch companion or BLE fallback can still stream directly
+        }
+      } else {
+        const phoneSensorRateHz = shouldUseKalmanInterpolation('phone', rateHz)
+          ? WATCH_NATIVE_GPS_MAX_RATE_HZ
+          : rateHz;
+        try {
+          await phoneLocRef.current.startWatching(phoneSensorRateHz, (payload) => {
+            handleGpsFix(payload);
+          });
+        } catch {
+          // If phone GPS permission/hardware is unavailable, fall back to Bluetooth LE
+          const next = fallbackCtrlRef.current.evaluateStatus(Date.now());
+          setSignalStatus(next);
+          if (next.mode === 'gps_weak_no_ble') {
+            triggerBleFallbackDiscovery();
+          }
+        }
+      }
+    },
+    [handleGpsFix, handleIncomingFix, triggerBleFallbackDiscovery],
+  );
+
+  const activateLocalTrackingForSession = useCallback(
+    async (session: TrackingSession) => {
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+
+      const deviceMeta: ActiveDeviceMetadata = {
+        ...activeDevice,
+        sampleRateHz,
+      };
+      const liveSession: TrackingSession = {
+        ...session,
+        status: 'active',
+        startedAt: session.status === 'scheduled' ? new Date().toISOString() : session.startedAt,
+        updatedAt: new Date().toISOString(),
+      };
+
+      await saveLocalSession(liveSession, {
+        syncStatus: liveSession.id.startsWith('local-')
+          ? 'pending_upload'
+          : 'synced',
+        uploadedSampleCount:
+          uploadedSampleCountRef.current[liveSession.id] ?? 0,
+      });
+
+      setActiveSession(liveSession);
+      setSelectedSessionId(liveSession.id);
+      setLocalSampleCount(0);
+      setLastSample(null);
+      setSessions((prev) => [
+        liveSession,
+        ...prev.filter((s) => s.id !== liveSession.id),
+      ]);
+      clientRef.current.subscribeSessions([liveSession.id]);
+
+      await startActiveInputStream(deviceMeta, sampleRateHz);
+    },
+    [activeDevice, sampleRateHz, startActiveInputStream],
+  );
+
+  const stopSessionTrackingWithReason = useCallback(
+    async (
+      reason: 'manual' | 'scheduled_end' | 'remote_stop',
+      remoteStoppedSession?: TrackingSession,
+    ) => {
+      stopActiveInputStreams(true);
+      const sess = activeSessionRef.current;
+      if (!sess) return;
+
+      const remaining = batchQueueRef.current.splice(0, 500);
+      let hadUploadFailure = sess.id.startsWith('local-');
+      if (remaining.length > 0 && !sess.id.startsWith('local-')) {
+        try {
+          await clientRef.current.ingestSessionBatch(sess.id, remaining);
+          const prevCount = uploadedSampleCountRef.current[sess.id] ?? 0;
+          uploadedSampleCountRef.current[sess.id] = prevCount + remaining.length;
+        } catch {
+          hadUploadFailure = true;
+        }
+      }
+
+      let stopped: TrackingSession = remoteStoppedSession ?? {
+        ...sess,
+        status: 'finished',
+        endedAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      };
+
+      let pendingStop = false;
+      if (!remoteStoppedSession && !sess.id.startsWith('local-')) {
+        try {
+          stopped = await clientRef.current.stopSession(sess.id);
+        } catch {
+          hadUploadFailure = true;
+          pendingStop = true;
+        }
+      }
+
+      const localSamples = await loadLocalSamples(sess.id);
+      let checksumVerified = false;
+
+      if (!sess.id.startsWith('local-') && !pendingStop) {
+        try {
+          const { checksum, sampleCount } = computeTrackDatasetChecksum(localSamples);
+          let verification = await clientRef.current.verifySessionChecksum(
+            sess.id,
+            checksum,
+            sampleCount,
+          );
+
+          if (!verification.matched) {
+            const fullPayloads: TelemetryIngestPayload[] = localSamples.map((s) => ({
+              deviceId: s.deviceId,
+              deviceName: s.deviceName,
+              sourceType: s.sourceType,
+              protocol: s.protocol,
+              sessionId: sess.id,
+              userId: s.userId,
+              userDisplayName: s.userDisplayName,
+              activityType: sess.activityType,
+              entityId: s.entityId,
+              latitude: s.location.coordinates[1],
+              longitude: s.location.coordinates[0],
+              altitudeMeters: s.altitudeMeters,
+              accuracyMeters: s.accuracyMeters,
+              speedMetersPerSec: s.speedMetersPerSec,
+              headingDegrees: s.headingDegrees,
+              satellites: s.satellites,
+              hdop: s.hdop,
+              recordedAt: s.recordedAt,
+              metadata: { kalmanFiltered: true },
+            }));
+            for (let i = 0; i < fullPayloads.length; i += 400) {
+              await clientRef.current.reconcileSessionTelemetry(
+                sess.id,
+                fullPayloads.slice(i, i + 400),
+                i === 0,
+              );
+            }
+            verification = await clientRef.current.verifySessionChecksum(
+              sess.id,
+              checksum,
+              sampleCount,
+            );
+          }
+
+          checksumVerified = verification.matched;
+          if (verification.session) {
+            stopped = verification.session;
+          } else if (verification.matched) {
+            stopped = { ...stopped, status: 'completed' };
+          }
+        } catch {
+          hadUploadFailure = true;
+        }
+      }
+
+      const uploadedSoFar = checksumVerified
+        ? localSamples.length
+        : (uploadedSampleCountRef.current[sess.id] ?? 0);
+      const needsSync =
+        hadUploadFailure ||
+        pendingStop ||
+        !checksumVerified ||
+        localSamples.length > uploadedSoFar;
+
+      await saveLocalSession(stopped, {
+        syncStatus: needsSync ? 'pending_upload' : 'synced',
+        uploadedSampleCount: uploadedSoFar,
+        pendingStop,
+      });
+
+      setActiveSession(null);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === stopped.id ? stopped : s)),
+      );
+      setSessionDetail((prev) =>
+        prev && prev.session.id === stopped.id
+          ? { ...prev, session: stopped }
+          : prev,
+      );
+      await refreshPendingUploadCount();
+
+      if (reason === 'scheduled_end' || reason === 'remote_stop' || isAppBackgrounded()) {
+        await notifyEventEnded({
+          session: stopped,
+          reason: reason === 'scheduled_end' ? 'scheduled_end' : 'manual',
+        });
+      }
+    },
+    [refreshPendingUploadCount, stopActiveInputStreams],
+  );
+
+  const handleStartScheduledEvent = useCallback(
+    async (session: TrackingSession) => {
+      handledScheduleStartsRef.current.add(session.id);
+      let startedSession = session;
+      if (!session.id.startsWith('local-')) {
+        try {
+          startedSession = await clientRef.current.startSession(session.id);
+        } catch {
+          // Offline or creator not reachable — still start local tracking immediately
+          startedSession = {
+            ...session,
+            status: 'active',
+            startedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+        }
+      }
+      await activateLocalTrackingForSession(startedSession);
+    },
+    [activateLocalTrackingForSession],
+  );
+
+  const activateLocalTrackingRef = useRef(activateLocalTrackingForSession);
+  const stopSessionRef = useRef(stopSessionTrackingWithReason);
+  const syncPendingRef = useRef(syncPendingLocalSessions);
+  const handleStartScheduledRef = useRef(handleStartScheduledEvent);
+  activateLocalTrackingRef.current = activateLocalTrackingForSession;
+  stopSessionRef.current = stopSessionTrackingWithReason;
+  syncPendingRef.current = syncPendingLocalSessions;
+  handleStartScheduledRef.current = handleStartScheduledEvent;
+
+  const connectBackend = useCallback(
+    (nextConfig: EndpointConfig, token: string | null) => {
+      clientRef.current.updateConfig(nextConfig);
+      clientRef.current.setAuthToken(token);
+      if (!token) return;
+
+      clientRef.current.connectWebSocket({
+        onStatusChange: (connected) => {
+          setWsConnected(connected);
+          if (connected) {
+            void syncPendingRef.current();
+            if (isLiveModeRef.current && selectedSessionIdRef.current) {
+              clientRef.current.subscribeLiveSession(
+                selectedSessionIdRef.current,
+              );
+            }
+          }
+        },
+        onPositionUpdate: () => {},
+        onGeofenceAlert: () => {},
+        onSessionPosition: (sessionId, sample) => {
+          // Avoid duplicating our own freshly appended local point if we are recording
+          if (
+            activeSessionRef.current?.id === sessionId &&
+            sample.userId === userRef.current?.id
+          ) {
+            return;
+          }
+          setSessionDetail((prev) => {
+            if (!prev || prev.session.id !== sessionId) return prev;
+            const key = sample.userId ?? sample.deviceId;
+            const idx = prev.tracks.findIndex((t) => t.userId === key);
+            const nextTracks = [...prev.tracks];
+            if (idx >= 0) {
+              const existing = nextTracks[idx].samples;
+              const last = existing[existing.length - 1];
+              if (last && last.id === sample.id && last.recordedAt === sample.recordedAt) {
+                return prev;
+              }
+              nextTracks[idx] = {
+                ...nextTracks[idx],
+                samples: [...existing, sample],
+              };
+            } else {
+              const fullName = sample.userDisplayName ?? sample.deviceName ?? key;
+              const parts = fullName.split(/\s+/);
+              nextTracks.push({
+                userId: key,
+                firstName: parts[0] ?? fullName,
+                lastName: parts.slice(1).join(' '),
+                displayName: fullName,
+                deviceName: sample.deviceName,
+                sourceType: sample.sourceType,
+                samples: [sample],
+              });
+            }
+            return { ...prev, tracks: nextTracks };
+          });
+        },
+        onLiveSnapshot: ({ sessionId, positions }) => {
+          if (positions.length === 0) return;
+          setSessionDetail((prev) => {
+            if (!prev || prev.session.id !== sessionId) return prev;
+            const nextTracks = [...prev.tracks];
+            for (const sample of positions) {
+              const key = sample.userId ?? sample.deviceId;
+              const idx = nextTracks.findIndex((t) => t.userId === key);
+              if (idx >= 0) {
+                const existing = nextTracks[idx].samples;
+                const last = existing[existing.length - 1];
+                if (last && last.id === sample.id && last.recordedAt === sample.recordedAt) {
+                  continue;
+                }
+                nextTracks[idx] = {
+                  ...nextTracks[idx],
+                  samples: [...existing, sample],
+                };
+              } else {
+                const fullName = sample.userDisplayName ?? sample.deviceName ?? key;
+                const parts = fullName.split(/\s+/);
+                nextTracks.push({
+                  userId: key,
+                  firstName: parts[0] ?? fullName,
+                  lastName: parts.slice(1).join(' '),
+                  displayName: fullName,
+                  deviceName: sample.deviceName,
+                  sourceType: sample.sourceType,
+                  samples: [sample],
+                });
+              }
+            }
+            return { ...prev, tracks: nextTracks };
+          });
+        },
+        onSessionStarted: ({ session, triggeredByUserId, triggeredByName }) => {
+          setSessions((prev) => [
+            session,
+            ...prev.filter((s) => s.id !== session.id),
+          ]);
+          const currentUser = userRef.current;
+          if (!currentUser) return;
+          const isMember =
+            session.ownerUserId === currentUser.id ||
+            session.participantIds.includes(currentUser.id);
+          if (!isMember || activeSessionRef.current?.id === session.id) return;
+
+          const backgrounded = isAppBackgrounded();
+          const shouldStartTracking =
+            !backgrounded || Boolean(currentUser.autoStartStopEvents);
+
+          if (triggeredByUserId !== currentUser.id) {
+            void notifyEventStarting({
+              session,
+              autoStarted: shouldStartTracking,
+              triggeredByName,
+            });
+          }
+
+          if (shouldStartTracking && !activeSessionRef.current) {
+            handledScheduleStartsRef.current.add(session.id);
+            void activateLocalTrackingRef.current(session);
+          }
+        },
+        onSessionStopped: ({ session, reason }) => {
+          setSessions((prev) =>
+            prev.map((s) => (s.id === session.id ? session : s)),
+          );
+          if (activeSessionRef.current?.id === session.id) {
+            void stopSessionRef.current(
+              reason === 'scheduled_end' ? 'scheduled_end' : 'remote_stop',
+              session,
+            );
+          }
+        },
+        onSessionDeleted: (deletedSessionId) => {
+          void removeLocalSession(deletedSessionId);
+          setSessions((prev) => prev.filter((s) => s.id !== deletedSessionId));
+          setSessionDetail((prev) =>
+            prev?.session.id === deletedSessionId ? null : prev,
+          );
+          setSelectedSessionId((prev) =>
+            prev === deletedSessionId ? null : prev,
+          );
+          if (activeSessionRef.current?.id === deletedSessionId) {
+            stopActiveInputStreams(true);
+            setActiveSession(null);
+          }
+        },
+        onSessionStatus: (updated) => {
+          setSessions((prev) => {
+            const exists = prev.some((s) => s.id === updated.id);
+            return exists
+              ? prev.map((s) => (s.id === updated.id ? updated : s))
+              : [updated, ...prev];
+          });
+          if (
+            activeSessionRef.current?.id === updated.id &&
+            updated.status === 'stopped'
+          ) {
+            void stopSessionRef.current('remote_stop', updated);
+          }
+        },
+        onError: (msg) => setHealthStatus(`WS error: ${msg}`),
+      });
+    },
+    [],
+  );
+
+  // Sync pending offline sessions when returning to foreground + retry while pending
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active' && authTokenRef.current) {
+        void syncPendingRef.current();
+      }
+    });
+    return () => sub.remove();
+  }, []);
+
+  useEffect(() => {
+    if (!user || pendingUploadCount === 0) return;
+    const timer = setInterval(() => {
+      void syncPendingRef.current();
+    }, 20_000);
+    return () => clearInterval(timer);
+  }, [user, pendingUploadCount]);
+
+  // Scheduled Event Watcher: handles auto-start at scheduledStartAt & auto-stop at scheduledEndAt
+  useEffect(() => {
+    if (!user) return;
+    const timer = setInterval(() => {
+      const nowMs = Date.now();
+      const currentUser = userRef.current;
+      if (!currentUser) return;
+
+      // 1. Auto-stop active session if it ran past its scheduled end time
+      const live = activeSessionRef.current;
+      if (live?.scheduledEndAt) {
+        const endMs = new Date(live.scheduledEndAt).getTime();
+        if (Number.isFinite(endMs) && nowMs >= endMs) {
+          void stopSessionRef.current('scheduled_end');
+          return;
+        }
+      }
+
+      // 2. Check upcoming scheduled events whose start time has arrived
+      for (const s of sessionsRef.current) {
+        if (s.status !== 'scheduled') continue;
+        if (handledScheduleStartsRef.current.has(s.id)) continue;
+        const isMember =
+          s.ownerUserId === currentUser.id ||
+          s.participantIds.includes(currentUser.id);
+        if (!isMember) continue;
+
+        const startMs = new Date(s.scheduledStartAt ?? s.startedAt).getTime();
+        const endMs = s.scheduledEndAt
+          ? new Date(s.scheduledEndAt).getTime()
+          : startMs + 2 * 60 * 60 * 1000;
+
+        if (nowMs >= startMs && nowMs < endMs) {
+          handledScheduleStartsRef.current.add(s.id);
+          const autoStart = Boolean(currentUser.autoStartStopEvents);
+          void notifyEventStarting({
+            session: s,
+            autoStarted: autoStart,
+          });
+          if (autoStart && !activeSessionRef.current) {
+            void handleStartScheduledRef.current(s);
+          }
+        }
+      }
+    }, 5_000);
+    return () => clearInterval(timer);
+  }, [user]);
+
+  // Restore remembered token on startup, or auto-login test user in dev when login=true (without Remember Me)
+  useEffect(() => {
+    if (authBootstrappedRef.current) return;
+    authBootstrappedRef.current = true;
+
+    void (async () => {
+      const stored = await loadStoredAuth();
+      if (stored) {
+        clientRef.current.setAuthToken(stored.token);
+        try {
+          const verifiedUser = await clientRef.current.me();
+          authTokenRef.current = stored.token;
+          setRememberedSession(true);
+          setUser(verifiedUser);
+          connectBackend(config, stored.token);
+          await syncPendingRef.current();
+          await Promise.all([refreshSessions(), refreshSocial()]);
+          return;
+        } catch {
+          // Stored token expired or invalid — clear it and continue
+          await saveStoredAuth(null);
+          clientRef.current.setAuthToken(null);
+        }
+      }
+
+      if (
+        DEV_AUTO_LOGIN_CONFIG.enabled &&
+        DEV_AUTO_LOGIN_CONFIG.email &&
+        DEV_AUTO_LOGIN_CONFIG.password
+      ) {
+        setAuthBusy(true);
+        try {
+          const res = await clientRef.current.login(
+            DEV_AUTO_LOGIN_CONFIG.email,
+            DEV_AUTO_LOGIN_CONFIG.password,
+          );
+          // Explicitly do NOT save to local storage (rememberMe = false)
+          authTokenRef.current = res.token;
+          clientRef.current.setAuthToken(res.token);
+          setRememberedSession(false);
+          setUser(res.user);
+          connectBackend(config, res.token);
+          await syncPendingRef.current();
+          await Promise.all([refreshSessions(), refreshSocial()]);
+        } catch (err) {
+          setAuthError(
+            err instanceof Error ? err.message : 'Dev auto-login failed',
+          );
+        } finally {
+          setAuthBusy(false);
+        }
+      }
+    })();
+  }, [config, connectBackend, refreshSessions, refreshSocial]);
+
+  // Push user's event schedule + auth config to paired Wear OS watch over Bluetooth Data Layer / Bridge
+  useEffect(() => {
+    if (!user) return;
+    const myEvents = filterSessionsByScope(
+      sessions,
+      user.id,
+      following.map((f) => f.userId),
+      'mine',
+    );
+    void syncScheduleToWearOsWatch(
+      myEvents,
+      user,
+      config.apiBaseUrl,
+      authTokenRef.current,
+    );
+  }, [sessions, user, following, config.apiBaseUrl]);
+
+  // Subscribe to Wear OS & Apple Watch native relays (Bluetooth schedule sync, live telemetry relay, checksum verify)
+  useEffect(() => {
+    const unsubWearOs = subscribeWearOsRelay(
+      (payload) => {
+        setWearOsAttached(true);
+        handleGpsFix(payload);
+      },
+      {
+        onConnectionChange: (conn) => {
+          setWearOsAttached(conn.connected);
+        },
+        onWatchMessage: (msg) => {
+          setWearOsAttached(true);
+          void (async () => {
+            try {
+              const body = msg.payloadJson ? JSON.parse(msg.payloadJson) : {};
+              if (msg.path === '/tracking/schedule/request') {
+                const currentUser = userRef.current;
+                if (currentUser) {
+                  const myEvents = sessionsRef.current.filter((s) =>
+                    isUserPartOfSession(s, currentUser.id),
+                  );
+                  await syncScheduleToWearOsWatch(
+                    myEvents,
+                    currentUser,
+                    config.apiBaseUrl,
+                    authTokenRef.current,
+                  );
+                }
+              } else if (msg.path === '/tracking/telemetry/stream') {
+                // Live-only relay from Wear OS over Bluetooth (no backfill replay during active recording)
+                const sid = String(body.sessionId ?? '');
+                const samples = Array.isArray(body.samples)
+                  ? (body.samples as TelemetryIngestPayload[])
+                  : [];
+                if (sid && samples.length > 0) {
+                  await clientRef.current
+                    .ingestSessionBatch(sid, samples)
+                    .catch(() => {
+                      // Drop missed live frame; watch retains SQLite copy for end-of-event checksum reconcile
+                    });
+                }
+              } else if (msg.path === '/tracking/session/start') {
+                const sid = String(body.sessionId ?? '');
+                if (sid) {
+                  const started = await clientRef.current.startSession(sid);
+                  setSessions((prev) =>
+                    prev.map((s) => (s.id === started.id ? started : s)),
+                  );
+                  await sendResponseToWearOsWatch('/tracking/session/start/ack', {
+                    sessionId: sid,
+                    ok: true,
+                    status: started.status,
+                  });
+                }
+              } else if (msg.path === '/tracking/session/stop') {
+                const sid = String(body.sessionId ?? '');
+                if (sid) {
+                  const stopped = await clientRef.current.stopSession(sid);
+                  setSessions((prev) =>
+                    prev.map((s) => (s.id === stopped.id ? stopped : s)),
+                  );
+                  await sendResponseToWearOsWatch('/tracking/session/stop/ack', {
+                    sessionId: sid,
+                    ok: true,
+                    status: stopped.status,
+                  });
+                }
+              } else if (msg.path === '/tracking/session/verify') {
+                const sid = String(body.sessionId ?? '');
+                const clientChecksum = String(body.clientChecksum ?? '');
+                const sampleCount = Number(body.sampleCount ?? 0);
+                if (sid && clientChecksum) {
+                  const res = await clientRef.current.verifySessionChecksum(
+                    sid,
+                    clientChecksum,
+                    sampleCount,
+                  );
+                  if (res.session) {
+                    setSessions((prev) =>
+                      prev.map((s) => (s.id === res.session!.id ? res.session! : s)),
+                    );
+                  }
+                  await sendResponseToWearOsWatch('/tracking/session/verify/ack', {
+                    sessionId: sid,
+                    matched: res.matched,
+                    status: res.status,
+                    serverChecksum: res.serverChecksum,
+                    serverCount: res.serverCount,
+                  });
+                  void refreshSessions();
+                }
+              } else if (msg.path === '/tracking/session/reconcile') {
+                const sid = String(body.sessionId ?? '');
+                const samples = Array.isArray(body.samples)
+                  ? (body.samples as TelemetryIngestPayload[])
+                  : [];
+                const replaceExisting = body.replaceExisting !== false;
+                if (sid) {
+                  const res = await clientRef.current.reconcileSessionTelemetry(
+                    sid,
+                    samples,
+                    replaceExisting,
+                  );
+                  await sendResponseToWearOsWatch('/tracking/session/reconcile/ack', {
+                    sessionId: sid,
+                    ok: true,
+                    replacedCount: res.replacedCount,
+                    serverChecksum: res.serverChecksum,
+                    serverCount: res.serverCount,
+                  });
+                }
+              }
+            } catch (err) {
+              await sendResponseToWearOsWatch(`${msg.path}/ack`, {
+                ok: false,
+                error: err instanceof Error ? err.message : 'Phone relay error',
+              });
+            }
+          })();
+        },
+      },
+    );
+    const unsubAppleWatch = subscribeAppleWatchRelay((payload) => {
+      setAppleWatchAttached(true);
+      handleGpsFix(payload);
+    });
+    return () => {
+      unsubWearOs();
+      unsubAppleWatch();
+      imuRef.current.stop();
+      phoneLocRef.current.stopWatching();
+      bleRef.current.stopSimulator();
+      void bleRef.current.disconnect();
+      clientRef.current.disconnectWebSocket();
+    };
+  }, [config.apiBaseUrl, handleGpsFix, refreshSessions]);
+
+  useEffect(() => {
+    if (!selectedSessionId || !user) return;
+    void loadSelectedSessionDetail(selectedSessionId);
+    const selectedSess = sessionsRef.current.find(
+      (s) => s.id === selectedSessionId,
+    );
+    if (selectedSess?.status === 'active') {
+      setIsLiveMode(true);
+      clientRef.current.subscribeLiveSession(selectedSessionId);
+    } else {
+      setIsLiveMode(false);
+      clientRef.current.unsubscribeLiveSession(selectedSessionId);
+    }
+  }, [selectedSessionId, user, loadSelectedSessionDetail]);
+
+  const handleStartTracking = async (opts: {
+    locationName: string;
+    activityType: ActivityType;
+    isPublicEvent: boolean;
+    invitedEmails: string[];
+    scheduledStartAt?: string;
+    scheduledEndAt?: string;
+  }) => {
+    if (!user) return;
+    const isScheduled = Boolean(
+      opts.scheduledStartAt &&
+        new Date(opts.scheduledStartAt).getTime() > Date.now() + 5000,
+    );
+    const resolvedPlace =
+      opts.locationName ||
+      (await phoneLocRef.current.resolveCurrentLocationName()) ||
+      'Field Session';
+    const stampedName = `${resolvedPlace} (${new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+    })})`;
+
+    const deviceMeta: ActiveDeviceMetadata = {
+      ...activeDevice,
+      sampleRateHz,
+    };
+
+    let created: TrackingSession;
+    try {
+      created = await clientRef.current.createSession({
+        locationName: opts.locationName || stampedName,
+        activityType: opts.activityType,
+        visibility: opts.isPublicEvent ? 'public_event' : 'private',
+        inviteOnly: true,
+        sampleRateHz,
+        deviceMetadata: deviceMeta,
+        invitedEmails: opts.invitedEmails,
+        scheduledStartAt: opts.scheduledStartAt,
+        scheduledEndAt: opts.scheduledEndAt,
+        status: isScheduled ? 'scheduled' : 'active',
+      });
+    } catch {
+      // Offline fallback session stored locally for automatic upload once connectivity returns
+      const nowIso = new Date().toISOString();
+      created = {
+        id: `local-${Date.now()}`,
+        ownerUserId: user.id,
+        ownerEmail: user.email,
+        ownerDisplayName: user.displayName,
+        locationName: opts.locationName || stampedName,
+        activityType: opts.activityType,
+        visibility: opts.isPublicEvent ? 'public_event' : 'private',
+        inviteOnly: true,
+        status: isScheduled ? 'scheduled' : 'active',
+        sampleRateHz,
+        deviceMetadata: deviceMeta,
+        invitedEmails: opts.invitedEmails,
+        participantIds: [user.id],
+        scheduledStartAt: opts.scheduledStartAt,
+        scheduledEndAt: opts.scheduledEndAt,
+        startedAt: opts.scheduledStartAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+    }
+
+    await saveLocalSession(created, {
+      syncStatus: created.id.startsWith('local-') ? 'pending_upload' : 'synced',
+      uploadedSampleCount: 0,
+    });
+    setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+
+    if (created.status === 'scheduled') {
+      setActiveTab('upcoming');
+      return;
+    }
+
+    setActiveSession(created);
+    setSelectedSessionId(created.id);
+    setLocalSampleCount(0);
+    setLastSample(null);
+    setSessionDetail({
+      session: created,
+      participants: [
+        {
+          userId: user.id,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          displayName: user.displayName,
+          email: user.email,
+        },
+      ],
+      tracks: [
+        {
+          userId: user.id,
+          firstName: user.firstName,
+          lastName: user.lastName,
+          displayName: user.displayName,
+          email: user.email,
+          deviceName: deviceMeta.deviceName,
+          sourceType: deviceMeta.sourceType,
+          samples: [],
+        },
+      ],
+    });
+    clientRef.current.subscribeSessions([created.id]);
+
+    await startActiveInputStream(deviceMeta, sampleRateHz);
+  };
+
+  const handleStopTracking = async () => {
+    await stopSessionTrackingWithReason('manual');
+  };
+
+  const handleJoinInvite = async (tokenOrUrl: string) => {
+    const token = parseInviteToken(tokenOrUrl);
+    if (!token || !user) return;
+    try {
+      const joined = await clientRef.current.joinEvent({ inviteToken: token });
+      await saveLocalSession(joined, { syncStatus: 'synced' });
+      setPendingInviteToken(null);
+      await refreshSessions();
+      if (joined.status === 'scheduled') {
+        setSelectedSessionId(joined.id);
+        setActiveTab('upcoming');
+        return;
+      }
+      setActiveSession(joined);
+      setSelectedSessionId(joined.id);
+      setLocalSampleCount(0);
+      clientRef.current.subscribeSessions([joined.id]);
+      await startActiveInputStream({ ...activeDevice, sampleRateHz }, sampleRateHz);
+    } catch (err) {
+      setBleError(err instanceof Error ? err.message : 'Unable to join event');
+    }
+  };
+
+  const handleLogin = async (
+    email: string,
+    password: string,
+    rememberMe: boolean,
+  ) => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const res = await clientRef.current.login(email, password);
+      if (rememberMe) {
+        await saveStoredAuth({ token: res.token, user: res.user });
+      } else {
+        await saveStoredAuth(null);
+      }
+      authTokenRef.current = res.token;
+      setRememberedSession(rememberMe);
+      clientRef.current.setAuthToken(res.token);
+      setUser(res.user);
+      connectBackend(config, res.token);
+      await syncPendingRef.current();
+      await Promise.all([refreshSessions(), refreshSocial()]);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Login failed');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleRegister = async (input: RegisterRequest, rememberMe: boolean) => {
+    setAuthBusy(true);
+    setAuthError(null);
+    try {
+      const res = await clientRef.current.register(input);
+      if (rememberMe) {
+        await saveStoredAuth({ token: res.token, user: res.user });
+      } else {
+        await saveStoredAuth(null);
+      }
+      authTokenRef.current = res.token;
+      setRememberedSession(rememberMe);
+      clientRef.current.setAuthToken(res.token);
+      setUser(res.user);
+      connectBackend(config, res.token);
+      await Promise.all([refreshSessions(), refreshSocial()]);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Registration failed');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleToggleFollowUser = async (targetUserId: string) => {
+    const isCurrentlyFollowing = following.some((f) => f.userId === targetUserId);
+    try {
+      if (isCurrentlyFollowing) {
+        await clientRef.current.unfollowUser(targetUserId);
+      } else {
+        await clientRef.current.followUser(targetUserId);
+      }
+      await Promise.all([refreshSocial(), refreshSessions()]);
+    } catch {
+      // Ignore transient network errors
+    }
+  };
+
+  const handleUnfollowUser = async (targetUserId: string) => {
+    await clientRef.current.unfollowUser(targetUserId);
+    setFollowing((prev) => prev.filter((u) => u.userId !== targetUserId));
+    await refreshSessions();
+  };
+
+  const handleRemoveFollower = async (followerUserId: string) => {
+    await clientRef.current.removeFollower(followerUserId);
+    setFollowers((prev) => prev.filter((u) => u.userId !== followerUserId));
+  };
+
+  const handleInviteFriend = async (email: string): Promise<InviteFriendResponse> => {
+    const res = await clientRef.current.inviteFriend(email);
+    if (res.status === 'followed' || res.status === 'already_following') {
+      await Promise.all([refreshSocial(), refreshSessions()]);
+    }
+    return res;
+  };
+
+  const handleUpdateProfile = async (input: UpdateProfileRequest) => {
+    const res = await clientRef.current.updateProfile(input);
+    authTokenRef.current = res.token;
+    if (rememberedSession) {
+      await saveStoredAuth({ token: res.token, user: res.user });
+    }
+    clientRef.current.setAuthToken(res.token);
+    setUser(res.user);
+    setManualSourceOverride(null);
+    setSimulatorOverride(false);
+    await refreshSessions();
+    if (selectedSessionId) {
+      await loadSelectedSessionDetail(selectedSessionId);
+    }
+  };
+
+  const refreshDeviceProfiles = useCallback(async () => {
+    try {
+      const res = await clientRef.current.listDeviceProfiles();
+      setDeviceProfiles(res.profiles);
+    } catch {
+      // Offline or unauthenticated
+    }
+  }, []);
+
+  const handleCreateDeviceProfile = async (input: {
+    name: string;
+    description?: string;
+  }): Promise<DeviceProfileWithTokenResponse> => {
+    const res = await clientRef.current.createDeviceProfile(input);
+    setDeviceProfiles((prev) => [res.profile, ...prev]);
+    return res;
+  };
+
+  const handleRegenerateDeviceToken = async (
+    profileId: string,
+  ): Promise<DeviceProfileWithTokenResponse> => {
+    const res = await clientRef.current.regenerateDeviceProfileToken(profileId);
+    setDeviceProfiles((prev) =>
+      prev.map((p) => (p.id === res.profile.id ? res.profile : p)),
+    );
+    return res;
+  };
+
+  const handleRevokeDeviceToken = async (
+    profileId: string,
+  ): Promise<RevokeDeviceTokenResponse> => {
+    const res = await clientRef.current.revokeDeviceProfileToken(profileId);
+    setDeviceProfiles((prev) =>
+      prev.map((p) => (p.id === res.profile.id ? res.profile : p)),
+    );
+    return res;
+  };
+
+  const handleDeleteDeviceProfile = async (profileId: string): Promise<void> => {
+    await clientRef.current.deleteDeviceProfile(profileId);
+    setDeviceProfiles((prev) => prev.filter((p) => p.id !== profileId));
+  };
+
+  const handleClaimTracker = async (
+    sessionId: string,
+    trackerId: string,
+  ): Promise<void> => {
+    const res = await clientRef.current.claimSessionTracker(sessionId, trackerId);
+    setSessions((prev) =>
+      prev.map((s) => (s.id === res.session.id ? res.session : s)),
+    );
+    await loadSelectedSessionDetail(sessionId);
+  };
+
+  const handleOpenFollowedUserEvents = useCallback(
+    async (targetUserId: string) => {
+      const target = following.find((f) => f.userId === targetUserId);
+      if (!target) return;
+
+      // Instant client-side preview from currently loaded sessions
+      const matchingLocal = sessionsRef.current.filter((s) =>
+        isUserPartOfSession(s, targetUserId),
+      );
+      setFollowedUserEvents({
+        user: {
+          userId: target.userId,
+          firstName: target.firstName,
+          lastName: target.lastName,
+          displayName: target.displayName,
+          email: target.email,
+        },
+        upcoming: getUpcomingSessionsOrdered(matchingLocal),
+        past: getPastSessionsOrdered(matchingLocal),
+      });
+      setFollowedEventsError(null);
+      setFollowedModalVisible(true);
+      setFollowedEventsLoading(true);
+
+      try {
+        const fresh = await clientRef.current.getFollowedUserEvents(targetUserId);
+        setFollowedUserEvents(fresh);
+      } catch (err) {
+        setFollowedEventsError(
+          err instanceof Error ? err.message : 'Unable to load user events',
+        );
+      } finally {
+        setFollowedEventsLoading(false);
+      }
+    },
+    [following],
+  );
+
+  const handleUpdateEvent = async (
+    sessionId: string,
+    input: UpdateSessionRequest,
+  ) => {
+    const updated = await clientRef.current.updateSession(sessionId, input);
+    await saveLocalSession(updated);
+    setSessions((prev) =>
+      prev
+        .map((s) => (s.id === updated.id ? updated : s))
+        .sort(
+          (a, b) =>
+            new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
+        ),
+    );
+    setSessionDetail((prev) =>
+      prev && prev.session.id === updated.id ? { ...prev, session: updated } : prev,
+    );
+  };
+
+  const handleDeleteEvent = async (sessionId: string) => {
+    if (!sessionId.startsWith('local-')) {
+      await clientRef.current.deleteSession(sessionId);
+    }
+    await removeLocalSession(sessionId);
+    setSessions((prev) => {
+      const remaining = prev.filter((s) => s.id !== sessionId);
+      setSelectedSessionId((curr) =>
+        curr === sessionId ? (remaining[0]?.id ?? null) : curr,
+      );
+      return remaining;
+    });
+    setSessionDetail((prev) => (prev?.session.id === sessionId ? null : prev));
+    await refreshPendingUploadCount();
+  };
+
+  const handleSelectSource = (source: DeviceSourceType) => {
+    if (source === 'simulator') {
+      setSimulatorOverride(true);
+      setManualSourceOverride(null);
+      return;
+    }
+    setSimulatorOverride(false);
+    if (source === 'wear_os' || source === 'apple_watch' || source === 'phone') {
+      setManualSourceOverride(source);
+    } else {
+      setManualSourceOverride('ble_gnss');
+    }
+  };
+
+  if (!user) {
+    if (showServerSetupOnAuth) {
+      return (
+        <SafeAreaProvider>
+          <SafeAreaView style={styles.root} edges={['top', 'bottom']}>
+            <StatusBar style="light" />
+            <View style={styles.header}>
+              <Text style={styles.headerTitle}>Server Configuration</Text>
+              <TouchableOpacity onPress={() => setShowServerSetupOnAuth(false)}>
+                <Text style={styles.linkText}>Back to Login</Text>
+              </TouchableOpacity>
+            </View>
+            <SettingsPanel
+              user={null}
+              config={config}
+              wsConnected={wsConnected}
+              healthStatus={healthStatus}
+              onApplyConfig={(next) => {
+                setConfig(next);
+                clientRef.current.updateConfig(next);
+              }}
+              onTestHealth={() =>
+                void clientRef.current
+                  .checkHealth()
+                  .then((h) => setHealthStatus(`${h.status} (${h.database})`))
+                  .catch((e) =>
+                    setHealthStatus(e instanceof Error ? e.message : 'Error'),
+                  )
+              }
+              onUpdateProfile={handleUpdateProfile}
+              onLogout={() => {}}
+            />
+          </SafeAreaView>
+        </SafeAreaProvider>
+      );
+    }
+
+    return (
+      <SafeAreaProvider>
+        <SafeAreaView style={styles.root} edges={['top', 'bottom']}>
+          <StatusBar style="light" />
+          <LoginPanel
+            pendingInviteToken={pendingInviteToken}
+            error={authError}
+            busy={authBusy}
+            onLogin={(e, p, rem) => void handleLogin(e, p, rem)}
+            onRegister={(input, rem) => void handleRegister(input, rem)}
+            onConfigureBackend={() => setShowServerSetupOnAuth(true)}
+          />
+        </SafeAreaView>
+      </SafeAreaProvider>
+    );
+  }
+
+  return (
+    <SafeAreaProvider>
+      <SafeAreaView style={styles.root} edges={['top', 'bottom']}>
+        <StatusBar style="light" />
+        <View style={styles.header}>
+          <View style={styles.headerLeft}>
+            <Text style={styles.headerTitle}>Tracking</Text>
+            <Text style={styles.headerSub}>
+              ● Logged in: {user.displayName} ({user.email})
+            </Text>
+          </View>
+          <View style={styles.headerRight}>
+            <Text
+              style={[
+                styles.wsBadge,
+                { color: wsConnected ? '#34d399' : '#f87171' },
+              ]}
+            >
+              {wsConnected ? '● LIVE' : '○ OFFLINE'}
+            </Text>
+            <TouchableOpacity
+              accessibilityLabel="Open profile settings"
+              style={styles.avatarButton}
+              onPress={() => {
+                setProfileModalOpen(true);
+                void refreshDeviceProfiles();
+              }}
+            >
+              <Text style={styles.avatarText}>
+                {getUserInitials(user.firstName, user.lastName)}
+              </Text>
+              <View style={styles.avatarOnlineDot} />
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        <ProfileSettingsModal
+          visible={profileModalOpen}
+          user={user}
+          rememberedSession={rememberedSession}
+          deviceResolutionNote={deviceResolutionNote}
+          rateResolutionNote={rateResolutionNote}
+          deviceWsUrl={`${config.wsUrl.replace(/\/ws\/?$/, '')}/mqtt`}
+          following={following}
+          followers={followers}
+          deviceProfiles={deviceProfiles}
+          onClose={() => setProfileModalOpen(false)}
+          onSave={handleUpdateProfile}
+          onRefreshSocial={refreshSocial}
+          onRefreshDeviceProfiles={refreshDeviceProfiles}
+          onCreateDeviceProfile={handleCreateDeviceProfile}
+          onRegenerateDeviceToken={handleRegenerateDeviceToken}
+          onRevokeDeviceToken={handleRevokeDeviceToken}
+          onDeleteDeviceProfile={handleDeleteDeviceProfile}
+          onUnfollow={handleUnfollowUser}
+          onRemoveFollower={handleRemoveFollower}
+          onInviteFriend={handleInviteFriend}
+          onViewFollowedUserEvents={(uid) =>
+            void handleOpenFollowedUserEvents(uid)
+          }
+          onLogout={() => {
+            stopActiveInputStreams(false);
+            clientRef.current.disconnectWebSocket();
+            clientRef.current.setAuthToken(null);
+            authTokenRef.current = null;
+            setRememberedSession(false);
+            void saveStoredAuth(null);
+            setUser(null);
+            setFollowing([]);
+            setFollowers([]);
+            setDeviceProfiles([]);
+            setActiveSession(null);
+          }}
+        />
+
+        <EditEventModal
+          visible={Boolean(editingSession)}
+          session={editingSession}
+          onClose={() => setEditingSession(null)}
+          onSave={handleUpdateEvent}
+          onDelete={handleDeleteEvent}
+        />
+
+        <FollowedUserEventsModal
+          visible={followedModalVisible}
+          data={followedUserEvents}
+          loading={followedEventsLoading}
+          error={followedEventsError}
+          onClose={() => setFollowedModalVisible(false)}
+          onSelectSession={(session) => {
+            setSelectedSessionId(session.id);
+            setActiveTab('map');
+          }}
+        />
+
+        {eventBanner && (
+          <View style={styles.eventBanner}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.eventBannerTitle}>{eventBanner.title}</Text>
+              <Text style={styles.eventBannerBody}>{eventBanner.body}</Text>
+            </View>
+            <TouchableOpacity onPress={() => setEventBanner(null)}>
+              <Text style={styles.eventBannerDismiss}>✕</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        {pendingInviteToken && (
+          <View style={styles.invitePrompt}>
+            <Text style={styles.invitePromptText}>
+              Ready to join invited event!
+            </Text>
+            <TouchableOpacity
+              style={styles.joinBtn}
+              onPress={() => void handleJoinInvite(pendingInviteToken)}
+            >
+              <Text style={styles.joinBtnText}>Join Now</Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
+        <View style={styles.body}>
+          {activeTab === 'upcoming' && (
+            <UpcomingEventsPanel
+              currentUserId={user.id}
+              followingUserIds={following.map((f) => f.userId)}
+              filterScope={sessionFilterScope}
+              onChangeFilterScope={setSessionFilterScope}
+              sessions={sessions}
+              autoStartStopEvents={Boolean(user.autoStartStopEvents)}
+              activeSessionId={activeSession?.id ?? null}
+              onStartScheduledEvent={(session) => {
+                void handleStartScheduledEvent(session);
+                setActiveTab('track');
+              }}
+              onCreateScheduledEvent={(opts) => {
+                void handleStartTracking({
+                  locationName: opts.locationName,
+                  activityType: opts.activityType,
+                  isPublicEvent: opts.isPublicEvent,
+                  invitedEmails: opts.invitedEmails,
+                  scheduledStartAt: opts.scheduledStartAt,
+                  scheduledEndAt: opts.scheduledEndAt,
+                });
+              }}
+              onOpenProfileSettings={() => setProfileModalOpen(true)}
+              onOpenFollowedUserEvents={(uid) =>
+                void handleOpenFollowedUserEvents(uid)
+              }
+              onOpenEventMenu={(session) => setEditingSession(session)}
+              onViewOnMap={(sessionId) => {
+                setSelectedSessionId(sessionId);
+                setActiveTab('map');
+              }}
+              onRefresh={() => {
+                void syncPendingLocalSessions();
+                void refreshSessions();
+              }}
+            />
+          )}
+
+          {activeTab === 'track' && (
+            <TrackControlPanel
+              activeDevice={activeDevice}
+              deviceResolutionNote={deviceResolutionNote}
+              rateResolutionNote={rateResolutionNote}
+              signalStatus={signalStatus}
+              trackingRateMode={trackingRateMode}
+              pendingUploadCount={pendingUploadCount}
+              syncStatusMessage={syncStatusMessage}
+              activeSession={activeSession}
+              localSampleCount={localSampleCount}
+              lastSample={lastSample}
+              sampleRateHz={sampleRateHz}
+              sensorRateHz={sensorRateHz}
+              kalmanInterpolationEnabled={kalmanInterpolationEnabled}
+              onStartTracking={(opts) => void handleStartTracking(opts)}
+              onStopTracking={() => void handleStopTracking()}
+              onSyncPendingUploads={() => void syncPendingLocalSessions()}
+              onJoinInviteToken={(tok) => void handleJoinInvite(tok)}
+              onInviteEmailToActive={(email) => {
+                if (!activeSession) return;
+                void clientRef.current
+                  .inviteToEvent(activeSession.id, [email])
+                  .then((updated) => setActiveSession(updated));
+              }}
+              onOpenDevicesTab={() => setActiveTab('devices')}
+            />
+          )}
+
+          {activeTab === 'map' && (
+            <SessionMapPanel
+              currentUserId={user.id}
+              followingUserIds={following.map((f) => f.userId)}
+              filterScope={sessionFilterScope}
+              onChangeFilterScope={setSessionFilterScope}
+              sessions={sessions}
+              selectedSessionId={selectedSessionId}
+              sessionDetail={sessionDetail}
+              isLiveMode={isLiveMode}
+              onActivateLive={() => {
+                if (!selectedSessionId) return;
+                setIsLiveMode(true);
+                clientRef.current.subscribeLiveSession(selectedSessionId);
+              }}
+              onScrubAwayFromLive={() => {
+                setIsLiveMode(false);
+                clientRef.current.unsubscribeLiveSession(
+                  selectedSessionId ?? undefined,
+                );
+              }}
+              onSelectSession={setSelectedSessionId}
+              onToggleFollow={(targetId) => void handleToggleFollowUser(targetId)}
+              onClaimTracker={handleClaimTracker}
+              onOpenFollowedUserEvents={(uid) =>
+                void handleOpenFollowedUserEvents(uid)
+              }
+              onOpenEventMenu={(session) => setEditingSession(session)}
+              onRefresh={() => {
+                void syncPendingLocalSessions();
+                void refreshSessions();
+                void refreshSocial();
+              }}
+            />
+          )}
+
+          {activeTab === 'devices' && (
+            <DeviceScannerPanel
+              activeDevice={activeDevice}
+              signalStatus={signalStatus}
+              scanning={scanning}
+              discoveredDevices={discoveredDevices}
+              connectedBleId={connectedBleId}
+              lastError={bleError}
+              onSelectSource={handleSelectSource}
+              onToggleScan={() => {
+                if (scanning) {
+                  bleRef.current.stopScan();
+                  setScanning(false);
+                  return;
+                }
+                setBleError(null);
+                setDiscoveredDevices([]);
+                setScanning(true);
+                bleRef.current.startScan(
+                  (dev) =>
+                    setDiscoveredDevices((prev) =>
+                      prev.some((d) => d.id === dev.id) ? prev : [...prev, dev],
+                    ),
+                  (err) => {
+                    setBleError(err);
+                    setScanning(false);
+                  },
+                );
+              }}
+              onConnectBle={(id) =>
+                void bleRef.current
+                  .connectAndStream(
+                    id,
+                    (payload) => handleBleFix(payload),
+                    (err) => setBleError(err),
+                  )
+                  .then(({ deviceId, deviceName }) => {
+                    setConnectedBleDevice({ deviceId, deviceName });
+                    setSimulatorOverride(false);
+                  })
+                  .catch((err) =>
+                    setBleError(
+                      err instanceof Error ? err.message : 'BLE GNSS connect failed',
+                    ),
+                  )
+              }
+              onDisconnectBle={() =>
+                void bleRef.current
+                  .disconnect()
+                  .then(() => setConnectedBleDevice(null))
+              }
+            />
+          )}
+
+          {activeTab === 'settings' && (
+            <SettingsPanel
+              user={user}
+              rememberedSession={rememberedSession}
+              deviceResolutionNote={deviceResolutionNote}
+              rateResolutionNote={rateResolutionNote}
+              config={config}
+              wsConnected={wsConnected}
+              healthStatus={healthStatus}
+              onApplyConfig={(next) => {
+                setConfig(next);
+                connectBackend(next, authTokenRef.current);
+              }}
+              onTestHealth={() =>
+                void clientRef.current
+                  .checkHealth()
+                  .then((h) => setHealthStatus(`${h.status} (${h.database})`))
+                  .catch((e) =>
+                    setHealthStatus(e instanceof Error ? e.message : 'Error'),
+                  )
+              }
+              onUpdateProfile={handleUpdateProfile}
+              onLogout={() => {
+                stopActiveInputStreams(false);
+                clientRef.current.disconnectWebSocket();
+                clientRef.current.setAuthToken(null);
+                authTokenRef.current = null;
+                setRememberedSession(false);
+                void saveStoredAuth(null);
+                setUser(null);
+                setFollowing([]);
+                setFollowers([]);
+                setActiveSession(null);
+              }}
+            />
+          )}
+        </View>
+
+        <View style={styles.tabBar}>
+          {(
+            [
+              { key: 'map', label: 'MAP' },
+              {
+                key: 'upcoming',
+                label: `UPCOMING (${
+                  getUpcomingSessionsOrdered(
+                    filterSessionsByScope(
+                      sessions,
+                      user.id,
+                      following.map((f) => f.userId),
+                      sessionFilterScope,
+                    ),
+                  ).length
+                })`,
+              },
+              { key: 'track', label: 'TRACK' },
+              { key: 'devices', label: 'DEVICES' },
+              { key: 'settings', label: 'SETTINGS' },
+            ] as Array<{ key: TabKey; label: string }>
+          ).map((tab) => (
+            <TouchableOpacity
+              key={tab.key}
+              accessibilityLabel={`Tab ${tab.key}`}
+              style={[styles.tabItem, activeTab === tab.key && styles.tabItemActive]}
+              onPress={() => setActiveTab(tab.key)}
+            >
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.tabLabel,
+                  activeTab === tab.key && styles.tabLabelActive,
+                ]}
+              >
+                {tab.label}
+              </Text>
+            </TouchableOpacity>
+          ))}
+        </View>
+      </SafeAreaView>
+    </SafeAreaProvider>
+  );
+}
+
+const styles = StyleSheet.create({
+  root: { flex: 1, backgroundColor: '#020617' },
+  header: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+    borderBottomColor: '#1e293b',
+  },
+  headerLeft: { flex: 1, paddingRight: 8 },
+  headerRight: { flexDirection: 'row', alignItems: 'center', gap: 10 },
+  headerTitle: { color: '#f8fafc', fontSize: 18, fontWeight: '800' },
+  headerSub: { color: '#94a3b8', fontSize: 11 },
+  wsBadge: { fontSize: 12, fontWeight: '700' },
+  avatarButton: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: '#0284c7',
+    borderWidth: 2,
+    borderColor: '#38bdf8',
+    alignItems: 'center',
+    justifyContent: 'center',
+    position: 'relative',
+  },
+  avatarText: { color: '#ffffff', fontSize: 13, fontWeight: '800' },
+  avatarOnlineDot: {
+    position: 'absolute',
+    right: -2,
+    bottom: -2,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: '#34d399',
+    borderWidth: 2,
+    borderColor: '#020617',
+  },
+  linkText: { color: '#38bdf8', fontSize: 13, fontWeight: '700' },
+  invitePrompt: {
+    backgroundColor: 'rgba(56, 189, 248, 0.16)',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  eventBanner: {
+    backgroundColor: 'rgba(16, 185, 129, 0.18)',
+    borderBottomWidth: 1,
+    borderBottomColor: '#10b981',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  eventBannerTitle: { color: '#6ee7b7', fontSize: 12, fontWeight: '800' },
+  eventBannerBody: { color: '#e2e8f0', fontSize: 11, marginTop: 2 },
+  eventBannerDismiss: { color: '#94a3b8', fontSize: 16, fontWeight: '700', paddingHorizontal: 6 },
+  invitePromptText: { color: '#e0f2fe', fontSize: 13, fontWeight: '600' },
+  joinBtn: {
+    backgroundColor: '#0284c7',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 8,
+  },
+  joinBtnText: { color: '#ffffff', fontSize: 12, fontWeight: '700' },
+  body: { flex: 1 },
+  tabBar: {
+    flexDirection: 'row',
+    borderTopWidth: 1,
+    borderTopColor: '#1e293b',
+    backgroundColor: '#0f172a',
+  },
+  tabItem: {
+    flex: 1,
+    paddingVertical: 14,
+    alignItems: 'center',
+  },
+  tabItemActive: {
+    borderTopWidth: 2,
+    borderTopColor: '#38bdf8',
+  },
+  tabLabel: { color: '#94a3b8', fontSize: 10, fontWeight: '700' },
+  tabLabelActive: { color: '#38bdf8' },
+});

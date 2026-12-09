@@ -1,0 +1,51 @@
+{
+  "expo": {
+    "name": "Tracking",
+    "slug": "tracking-mobile",
+    "scheme": "tracking",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.tracking.mobile",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "Connect to Bluetooth GNSS trackers and wearable devices for realtime location tracking.",
+        "NSLocationWhenInUseUsageDescription": "Display your position relative to tracked people, objects, and geofences.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Maintain continuous position updates when recording sessions or relaying Bluetooth GNSS telemetry.",
+        "UIBackgroundModes": ["bluetooth-central", "location"],
+        "NSAppTransportSecurity": {
+          "NSAllowsLocalNetworking": true
+        }
+      }
+    },
+    "android": {
+      "package": "com.tracking.mobile",
+      "permissions": [
+        "android.permission.BLUETOOTH",
+        "android.permission.BLUETOOTH_ADMIN",
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_BACKGROUND_LOCATION"
+      ]
+    },
+    "plugins": [
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": true,
+          "modes": ["peripheral", "central"],
+          "bluetoothAlwaysPermission": "Allow Tracking to connect to Bluetooth GNSS devices."
+        }
+      ],
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "Allow Tracking to record and relay location in the background."
+        }
+      ]
+    ]
+  }
+}

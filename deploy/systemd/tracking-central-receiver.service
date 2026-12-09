@@ -1,0 +1,26 @@
+[Unit]
+Description=Tracking Central Receiver -> Upstream Tracker Backend MQTT/WSS Bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/tracking
+# Set PRODUCTION_MODE=true in production to enforce wss:// / mqtts:// and valid TLS certificates.
+# Set PRODUCTION_MODE=false in development/staging to allow self-signed / untrusted Nginx TLS certificates.
+Environment="NODE_ENV=production"
+Environment="PRODUCTION_MODE=true"
+# Use mqtts://172.28.0.30:8883 (TLS TCP -> backend:1883) or wss://172.28.0.30/mqtt (WebSocket)
+Environment="TRACKING_UPSTREAM_WS_URL=mqtts://172.28.0.30:8883"
+Environment="TRACKING_USER_ID=<USER_UID>"
+Environment="TRACKING_DEVICE_ACCESS_TOKEN=<DEVICE_ACCESS_TOKEN>"
+Environment="TRACKING_MQTT_VERSION=5"
+Environment="TRACKING_CA_CERT=/etc/tracking-ca/ca.crt"
+ExecStart=/usr/bin/node /opt/tracking/scripts/central-receiver-bridge.mjs
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

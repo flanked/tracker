@@ -1,0 +1,97 @@
+services:
+  mongo:
+    image: mongo:8.0
+    container_name: tracking-mongo
+    restart: unless-stopped
+    ports:
+      - '27017:27017'
+    environment:
+      MONGO_INITDB_DATABASE: ${MONGODB_DB:-tracking}
+    volumes:
+      - mongo_data:/data/db
+      - ./infra/mongo-init.js:/docker-entrypoint-initdb.d/mongo-init.js:ro
+    networks:
+      tracking_net:
+        ipv4_address: ${MONGO_IP:-172.28.0.10}
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', 'db.adminCommand("ping").ok']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    container_name: tracking-backend
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+    ports:
+      - '${PORT:-8080}:8080'
+      - '${MQTT_TCP_PORT:-1883}:1883'
+    volumes:
+      # Shared CA public cert installed into container trust store & NODE_EXTRA_CA_CERTS
+      - ./certs/ca/ca.crt:/etc/tracking-ca/ca.crt:ro
+    networks:
+      tracking_net:
+        ipv4_address: ${BACKEND_IP:-172.28.0.20}
+    environment:
+      PORT: 8080
+      MQTT_PORT: ${MQTT_PORT:-1883}
+      HOST: 0.0.0.0
+      NODE_ENV: ${NODE_ENV:-development}
+      PRODUCTION_MODE: ${PRODUCTION_MODE:-false}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      AUTH_SECRET: ${AUTH_SECRET:-local-dev-tracking-secret-change-in-prod}
+      PUBLIC_WEB_URL: ${PUBLIC_WEB_URL:-https://localhost}
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/tracking}
+      MONGODB_DB: ${MONGODB_DB:-tracking}
+      POSITION_TTL_SECONDS: ${POSITION_TTL_SECONDS:-2592000}
+      API_KEY: ${API_KEY:-}
+      TEST_USER_EMAIL: ${TEST_USER_EMAIL:-test@test.internal}
+      TEST_USER_FIRST_NAME: ${TEST_USER_FIRST_NAME:-Test}
+      TEST_USER_LAST_NAME: ${TEST_USER_LAST_NAME:-User}
+      TEST_USER_GENDER: ${TEST_USER_GENDER:-not_specified}
+      TEST_USER_DOB: ${TEST_USER_DOB:-1985-06-06}
+      TEST_USER_PASSWORD: ${TEST_USER_PASSWORD:-test@123}
+      SEED_SAMPLE_SESSIONS: ${SEED_SAMPLE_SESSIONS:-true}
+      SAMPLE_RUN_SESSION_ID: ${SAMPLE_RUN_SESSION_ID:-675100000000000000000001}
+      SAMPLE_SOCCER_SESSION_ID: ${SAMPLE_SOCCER_SESSION_ID:-675100000000000000000002}
+
+  web:
+    build:
+      context: .
+      dockerfile: web/Dockerfile
+    container_name: tracking-web
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - '${WEB_HTTP_PORT:-80}:80'
+      - '${WEB_HTTPS_PORT:-443}:443'
+      - '${MQTT_TLS_PORT:-8883}:8883'
+    volumes:
+      # Shared Dev CA cert + key so Nginx signs a TLS cert for its own Docker IP
+      # and installs ca.crt into its container trust store.
+      - ./certs/ca:/etc/tracking-ca:ro
+    networks:
+      tracking_net:
+        ipv4_address: ${NGINX_IP:-172.28.0.30}
+    environment:
+      TLS_EXTRA_SANS: ${TLS_EXTRA_SANS:-}
+
+volumes:
+  mongo_data:
+
+networks:
+  tracking_net:
+    name: tracking_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: ${DOCKER_SUBNET:-172.28.0.0/16}
+          gateway: ${DOCKER_GATEWAY:-172.28.0.1}

@@ -1,0 +1,27 @@
+{
+  "name": "tracking-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cross-platform realtime GPS, Wear OS, Apple Watch & BLE GNSS tracking platform with React Native, React Web, containerized Fastify, and MongoDB GIS",
+  "workspaces": [
+    "shared",
+    "backend",
+    "mobile",
+    "web"
+  ],
+  "scripts": {
+    "build:shared": "npm --workspace=shared run build",
+    "build:backend": "npm --workspace=backend run build",
+    "build:web": "npm --workspace=web run build",
+    "build:android:apk": "node scripts/build-android-apk.mjs",
+    "build:android:apk:lan": "node scripts/build-android-apk.mjs --lan",
+    "wearos:emulator": "node scripts/start-wearos-emulator.mjs",
+    "certs:ca": "bash scripts/generate-dev-ca.sh",
+    "dev:backend": "npm --workspace=backend run dev",
+    "dev:web": "npm --workspace=web run dev",
+    "seed:test-user": "node scripts/seed-test-user.mjs",
+    "typecheck": "npm --workspace=shared run typecheck && npm --workspace=backend run typecheck && npm --workspace=mobile run typecheck && npm --workspace=web run typecheck",
+    "docker:up": "docker compose up --build",
+    "docker:down": "docker compose down"
+  }
+}
