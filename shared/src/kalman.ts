@@ -380,6 +380,7 @@ export class GpsKalmanInterpolator {
     alt: AxisState | null,
     interpolated: boolean,
     imuFused: boolean,
+    kalmanDerived = true,
   ): TelemetryIngestPayload {
     const { latitude, longitude } = this.toLatLon(x.p, y.p);
     const speed = Math.hypot(x.v, y.v);
@@ -391,6 +392,7 @@ export class GpsKalmanInterpolator {
 
     return {
       ...template,
+      source: kalmanDerived ? 'kf' : (template.source ?? 'gps'),
       latitude,
       longitude,
       altitudeMeters: alt ? Math.round(alt.p * 100) / 100 : template.altitudeMeters,
@@ -401,7 +403,7 @@ export class GpsKalmanInterpolator {
       recordedAt: new Date(timestampMs).toISOString(),
       metadata: {
         ...template.metadata,
-        kalmanFiltered: true,
+        kalmanFiltered: kalmanDerived,
         kalmanInterpolated: interpolated,
         imuFused,
         kalmanTargetRateHz: this.targetRateHz,
@@ -478,6 +480,7 @@ export class GpsKalmanInterpolator {
           this.stateX,
           this.stateY,
           this.stateAlt,
+          false,
           false,
           false,
         ),

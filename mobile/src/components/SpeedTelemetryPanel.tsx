@@ -2,10 +2,29 @@ import React from 'react';
 import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
 import {
   computeSpeedWindow,
+  formatPointSourceLabel,
   formatSourceLabel,
+  getPointSourceBadgeKind,
+  hasSampleLocalCoords,
   SPEED_WINDOW_OPTIONS,
+  type PointSourceBadgeKind,
   type SessionParticipantTrack,
 } from '@tracking/shared';
+
+function badgeColors(kind: PointSourceBadgeKind): { bg: string; border: string; text: string } {
+  switch (kind) {
+    case 'kf':
+      return { bg: 'rgba(192,132,252,0.18)', border: '#c084fc', text: '#e9d5ff' };
+    case 'gps':
+      return { bg: 'rgba(16,185,129,0.18)', border: '#34d399', text: '#6ee7b7' };
+    case 'uwb':
+      return { bg: 'rgba(245,158,11,0.18)', border: '#fbbf24', text: '#fde68a' };
+    case 'ble':
+      return { bg: 'rgba(56,189,248,0.18)', border: '#38bdf8', text: '#bae6fd' };
+    default:
+      return { bg: 'rgba(148,163,184,0.18)', border: '#64748b', text: '#cbd5e1' };
+  }
+}
 
 interface SpeedTelemetryPanelProps {
   track: SessionParticipantTrack;
@@ -147,15 +166,53 @@ export function SpeedTelemetryPanel({
           ? ` • @ ${new Date(activeSample.recordedAt).toLocaleTimeString()}`
           : ''}
       </Text>
-      {activeSample && (
-        <Text style={styles.coordMeta}>
-          Pos: {activeSample.location.coordinates[1].toFixed(5)},{' '}
-          {activeSample.location.coordinates[0].toFixed(5)}
-          {typeof activeSample.altitudeMeters === 'number'
-            ? ` • Alt ${activeSample.altitudeMeters.toFixed(0)}m`
-            : ''}
-        </Text>
-      )}
+      {activeSample && (() => {
+        const hasLocal = hasSampleLocalCoords(activeSample);
+        const srcLabel = formatPointSourceLabel(
+          activeSample.source,
+          activeSample.sourceType,
+          hasLocal,
+        );
+        const srcColors = badgeColors(
+          getPointSourceBadgeKind(activeSample.source, activeSample.sourceType, hasLocal),
+        );
+        return (
+          <View style={styles.coordBlock}>
+            <View style={styles.sourceBadgeRow}>
+              <View
+                style={[
+                  styles.sourceBadge,
+                  { backgroundColor: srcColors.bg, borderColor: srcColors.border },
+                ]}
+              >
+                <Text style={[styles.sourceBadgeText, { color: srcColors.text }]}>
+                  Source: {srcLabel}
+                </Text>
+              </View>
+              {typeof activeSample.accuracyMeters === 'number' && (
+                <Text style={styles.coordMeta}>
+                  ±{activeSample.accuracyMeters.toFixed(1)}m
+                </Text>
+              )}
+            </View>
+            {activeSample.location?.coordinates && (
+              <Text style={styles.coordMeta}>
+                Pos: {activeSample.location.coordinates[1].toFixed(5)},{' '}
+                {activeSample.location.coordinates[0].toFixed(5)}
+                {typeof activeSample.altitudeMeters === 'number'
+                  ? ` • Alt ${activeSample.altitudeMeters.toFixed(1)}m`
+                  : ''}
+              </Text>
+            )}
+            {hasLocal && (
+              <Text style={styles.coordMeta}>
+                XYZ: {activeSample.x!.toFixed(2)}, {activeSample.y!.toFixed(2)},{' '}
+                {activeSample.z!.toFixed(2)}m
+              </Text>
+            )}
+          </View>
+        );
+      })()}
 
       <View style={styles.heroRow}>
         <View style={styles.compassBox}>
@@ -231,27 +288,43 @@ export function SpeedTelemetryPanel({
       ) : (
         <View style={styles.table}>
           <View style={styles.tableHeader}>
-            <Text style={[styles.th, { width: 48 }]}>Time</Text>
-            <Text style={[styles.th, { width: 44 }]}>m/s</Text>
+            <Text style={[styles.th, { width: 42 }]}>Time</Text>
+            <Text style={[styles.th, { width: 38 }]}>Src</Text>
+            <Text style={[styles.th, { width: 40 }]}>m/s</Text>
             <Text style={[styles.th, { flex: 1 }]}>Speed ({windowSeconds}s)</Text>
-            <Text style={[styles.th, { width: 52, textAlign: 'right' }]}>Dir</Text>
+            <Text style={[styles.th, { width: 48, textAlign: 'right' }]}>Dir</Text>
           </View>
           {rows.map((row) => {
             const pct = Math.min(
               100,
               Math.max(4, Math.round((row.speedMetersPerSec / maxForScale) * 100)),
             );
+            const rowColors = badgeColors(row.sourceBadge);
             return (
               <View
                 key={`${row.recordedAt}-${row.offsetSeconds}`}
                 style={styles.tableRow}
               >
-                <Text style={[styles.td, { width: 48 }]}>
+                <Text style={[styles.td, { width: 42 }]}>
                   {row.offsetSeconds === 0
                     ? '0.0s'
                     : `${row.offsetSeconds.toFixed(1)}s`}
                 </Text>
-                <Text style={[styles.td, { width: 44 }]}>
+                <View style={{ width: 38 }}>
+                  <Text
+                    style={[
+                      styles.srcChipText,
+                      {
+                        backgroundColor: rowColors.bg,
+                        borderColor: rowColors.border,
+                        color: rowColors.text,
+                      },
+                    ]}
+                  >
+                    {row.sourceShortTag}
+                  </Text>
+                </View>
+                <Text style={[styles.td, { width: 40 }]}>
                   {row.speedMetersPerSec.toFixed(1)}
                 </Text>
                 <View style={styles.barWrap}>
@@ -326,6 +399,33 @@ const styles = StyleSheet.create({
   clickableName: { color: '#38bdf8', textDecorationLine: 'underline' },
   role: { color: '#34d399', fontSize: 10, fontWeight: '800' },
   meta: { color: '#94a3b8', fontSize: 12 },
+  coordBlock: { gap: 4 },
+  sourceBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  sourceBadge: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  sourceBadgeText: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  srcChipText: {
+    alignSelf: 'flex-start',
+    paddingHorizontal: 4,
+    paddingVertical: 1,
+    borderRadius: 4,
+    borderWidth: 1,
+    fontSize: 9,
+    fontWeight: '800',
+    overflow: 'hidden',
+  },
   coordMeta: {
     color: '#64748b',
     fontSize: 11,

@@ -1,10 +1,13 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
   buildTrackHeatmapCells,
+  formatPointSourceLabel,
   formatSourceLabel,
+  getPointSourceBadgeKind,
   getUserInitials,
+  hasSampleLocalCoords,
   heatmapIntensityToColor,
   MAX_LIVE_POSITION_USERS,
   MAX_MAPPED_USERS,
@@ -56,6 +59,86 @@ function escapeHtml(text: string): string {
     .replaceAll('"', '&quot;');
 }
 
+function downsampleForMarkers(
+  samples: PositionHistorySample[],
+  maxMarkers: number,
+): PositionHistorySample[] {
+  if (samples.length <= maxMarkers) return samples;
+  const step = (samples.length - 1) / (maxMarkers - 1);
+  const result: PositionHistorySample[] = [];
+  for (let i = 0; i < maxMarkers; i += 1) {
+    result.push(samples[Math.round(i * step)]);
+  }
+  return result;
+}
+
+function sourceRingColor(sample: PositionHistorySample, fallback: string): string {
+  const kind = getPointSourceBadgeKind(
+    sample.source,
+    sample.sourceType,
+    hasSampleLocalCoords(sample),
+  );
+  if (kind === 'kf') return '#c084fc';
+  if (kind === 'uwb') return '#fbbf24';
+  if (kind === 'gps') return '#34d399';
+  if (kind === 'ble') return '#38bdf8';
+  return fallback;
+}
+
+function buildPointTooltipHtml(
+  title: string,
+  sample: PositionHistorySample,
+  deviceText?: string,
+): string {
+  const hasLocal = hasSampleLocalCoords(sample);
+  const srcLabel = escapeHtml(
+    formatPointSourceLabel(sample.source, sample.sourceType, hasLocal),
+  );
+  const badgeKind = getPointSourceBadgeKind(sample.source, sample.sourceType, hasLocal);
+  const parts: string[] = [
+    `<strong>${title}</strong>`,
+    `Source: <span class="point-source-badge source-${badgeKind}">${srcLabel}</span>`,
+  ];
+  if (deviceText) {
+    parts.push(`Device: ${deviceText}`);
+  }
+  if (sample.location?.coordinates) {
+    const lat = sample.location.coordinates[1].toFixed(6);
+    const lon = sample.location.coordinates[0].toFixed(6);
+    const alt =
+      typeof sample.altitudeMeters === 'number'
+        ? ` • Alt ${sample.altitudeMeters.toFixed(1)} m`
+        : '';
+    parts.push(`Pos: ${lat}, ${lon}${alt}`);
+  }
+  if (hasLocal) {
+    parts.push(
+      `XYZ: ${sample.x!.toFixed(2)}, ${sample.y!.toFixed(2)}, ${sample.z!.toFixed(2)} m`,
+    );
+  }
+  const metrics: string[] = [];
+  if (typeof sample.speedMetersPerSec === 'number') {
+    metrics.push(`${sample.speedMetersPerSec.toFixed(1)} m/s`);
+  }
+  if (typeof sample.accuracyMeters === 'number') {
+    metrics.push(`±${sample.accuracyMeters.toFixed(1)} m`);
+  }
+  if (typeof sample.satellites === 'number' && sample.satellites > 0) {
+    metrics.push(`${sample.satellites} sats`);
+  }
+  if (typeof sample.rssi === 'number') {
+    metrics.push(`RSSI ${sample.rssi} dBm`);
+  }
+  if (sample.receiverId) {
+    metrics.push(`RX ${escapeHtml(sample.receiverId)}`);
+  }
+  if (metrics.length > 0) {
+    parts.push(metrics.join(' • '));
+  }
+  parts.push(escapeHtml(new Date(sample.recordedAt).toLocaleTimeString()));
+  return parts.join('<br/>');
+}
+
 export function SessionMap({
   sessionId,
   tracks,
@@ -74,6 +157,28 @@ export function SessionMap({
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
   const hasFitBoundsRef = useRef(false);
+
+  // Local 3D (X/Y/Z) tracks for points that carry Cartesian coordinates without lat/lon
+  const localOnlyTracks = useMemo(() => {
+    const out: Array<{
+      track: SessionParticipantTrack;
+      color: string;
+      samples: PositionHistorySample[];
+    }> = [];
+    tracks.slice(0, MAX_MAPPED_USERS).forEach((track, idx) => {
+      const localSamples = track.samples.filter(
+        (s) => hasSampleLocalCoords(s) && !s.location?.coordinates,
+      );
+      if (localSamples.length > 0) {
+        out.push({
+          track,
+          color: trackColorMap[track.userId] ?? TRACK_COLORS[idx % TRACK_COLORS.length],
+          samples: localSamples,
+        });
+      }
+    });
+    return out;
+  }, [tracks, trackColorMap]);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -130,14 +235,15 @@ export function SessionMap({
     // Live Positions layer: shows the current position of up to 20 participants at the timeline cursor (or latest in Live mode)
     if (layerMode === 'positions') {
       mappedTracks.forEach((track, idx) => {
-        if (track.samples.length === 0) return;
+        const geoSamples = track.samples.filter((s) => Boolean(s.location?.coordinates));
+        if (geoSamples.length === 0) return;
         const color =
           trackColorMap[track.userId] ?? TRACK_COLORS[idx % TRACK_COLORS.length];
         const sample =
           isLiveMode || cursorTimestampMs === null
-            ? track.samples[track.samples.length - 1]
-            : findSampleAtTimestamp(track.samples, cursorTimestampMs);
-        if (!sample) return;
+            ? geoSamples[geoSamples.length - 1]
+            : findSampleAtTimestamp(geoSamples, cursorTimestampMs);
+        if (!sample?.location?.coordinates) return;
 
         const latLng: L.LatLngExpression = [
           sample.location.coordinates[1],
@@ -160,7 +266,11 @@ export function SessionMap({
         );
         const firstNameSafe = escapeHtml(track.firstName);
         const fullNameSafe = escapeHtml(track.displayName);
-        const speedText = `${sample.speedMetersPerSec?.toFixed(1) ?? '0.0'} m/s`;
+        const deviceText = escapeHtml(
+          track.deviceName ??
+            (track.sourceType ? formatSourceLabel(track.sourceType) : 'Pending GPS'),
+        );
+        const detailHtml = buildPointTooltipHtml(fullNameSafe, sample, deviceText);
 
         const icon = L.divIcon({
           className: 'player-position-wrapper',
@@ -173,9 +283,8 @@ export function SessionMap({
         });
 
         L.marker(latLng, { icon })
-          .bindTooltip(
-            `<strong>${fullNameSafe}</strong><br/>${speedText} • ${new Date(sample.recordedAt).toLocaleTimeString()}`,
-          )
+          .bindTooltip(detailHtml)
+          .bindPopup(detailHtml)
           .on('mouseover', () => onHoverParticipant(track.userId))
           .on('mouseout', () => onHoverParticipant(null))
           .on('click', () => onSelectParticipant(track.userId))
@@ -236,24 +345,22 @@ export function SessionMap({
       const isHighlighted =
         selectedParticipantId === track.userId || hoveredParticipantId === track.userId;
 
-      const latLngs: L.LatLngExpression[] = track.samples.map((s) => [
-        s.location.coordinates[1],
-        s.location.coordinates[0],
+      const geoSamples = track.samples.filter((s) => Boolean(s.location?.coordinates));
+      const latLngs: L.LatLngExpression[] = geoSamples.map((s) => [
+        s.location!.coordinates[1],
+        s.location!.coordinates[0],
       ]);
       allLatLngs.push(...latLngs);
 
       if (layerMode === 'track' && latLngs.length >= 2) {
         const line = L.polyline(latLngs, {
           color,
-          weight: isHighlighted ? 6 : 4,
-          opacity: isHighlighted ? 1 : 0.85,
+          weight: isHighlighted ? 5 : 3.5,
+          opacity: isHighlighted ? 0.95 : 0.78,
         });
         line.bindTooltip(
-          `<strong>${safeName}</strong><br/>${deviceText} (${track.samples.length} pts)`,
+          `<strong>${safeName}</strong><br/>${deviceText} (${geoSamples.length} pts)`,
           { sticky: true },
-        );
-        line.bindPopup(
-          `<strong>${safeName}</strong><br/>Device: ${deviceText}<br/>Points: ${track.samples.length}`,
         );
         line.on('mouseover', () => onHoverParticipant(track.userId));
         line.on('mouseout', () => onHoverParticipant(null));
@@ -261,16 +368,43 @@ export function SessionMap({
         line.addTo(group);
       }
 
-      if (layerMode === 'track' && latLngs.length >= 1) {
-        const start = latLngs[0];
-        const startMarker = L.circleMarker(start, {
-          radius: isHighlighted ? 7 : 5,
+      // Inspectable point markers along the track so hovering/clicking any point reveals its Source (GPS, UWB, Kalman Filtered, etc.)
+      if (layerMode === 'track' && geoSamples.length >= 1) {
+        const markerSamples = downsampleForMarkers(geoSamples, 160);
+        for (const pt of markerSamples) {
+          if (!pt.location?.coordinates) continue;
+          const ptDetail = buildPointTooltipHtml(safeName, pt, deviceText);
+          const ring = sourceRingColor(pt, color);
+          L.circleMarker([pt.location.coordinates[1], pt.location.coordinates[0]], {
+            radius: isHighlighted ? 4.5 : 3.5,
+            color: ring,
+            fillColor: color,
+            fillOpacity: 0.9,
+            weight: 1.8,
+          })
+            .bindTooltip(ptDetail)
+            .bindPopup(ptDetail)
+            .on('mouseover', () => onHoverParticipant(track.userId))
+            .on('mouseout', () => onHoverParticipant(null))
+            .on('click', () => onSelectParticipant(track.userId))
+            .addTo(group);
+        }
+
+        const startSample = geoSamples[0];
+        const startDetail = buildPointTooltipHtml(
+          `${safeName} (Start)`,
+          startSample,
+          deviceText,
+        );
+        const startMarker = L.circleMarker(latLngs[0], {
+          radius: isHighlighted ? 7 : 5.5,
           color: '#ffffff',
           fillColor: color,
           fillOpacity: 1,
           weight: 2,
         })
-          .bindTooltip(`${safeName} (Start)`)
+          .bindTooltip(startDetail)
+          .bindPopup(startDetail)
           .on('mouseover', () => onHoverParticipant(track.userId))
           .on('mouseout', () => onHoverParticipant(null))
           .on('click', () => onSelectParticipant(track.userId));
@@ -278,11 +412,11 @@ export function SessionMap({
       }
 
       // Live position marker when active
-      if (isActiveSession && track.samples.length > 0) {
-        const latest = track.samples[track.samples.length - 1];
+      if (isActiveSession && geoSamples.length > 0) {
+        const latest = geoSamples[geoSamples.length - 1];
         const latestLatLng: L.LatLngExpression = [
-          latest.location.coordinates[1],
-          latest.location.coordinates[0],
+          latest.location!.coordinates[1],
+          latest.location!.coordinates[0],
         ];
         if (
           selectedParticipantId === track.userId ||
@@ -290,6 +424,11 @@ export function SessionMap({
         ) {
           liveFollowTarget = latestLatLng;
         }
+        const liveDetail = buildPointTooltipHtml(
+          `${safeName} (LIVE)`,
+          latest,
+          deviceText,
+        );
 
         L.circleMarker(latestLatLng, {
           radius: isHighlighted ? 11 : 9,
@@ -298,10 +437,8 @@ export function SessionMap({
           fillOpacity: 0.95,
           weight: 3,
         })
-          .bindTooltip(`${safeName} (LIVE)`)
-          .bindPopup(
-            `<strong>${safeName} (LIVE)</strong><br/>Device: ${deviceText}<br/>Speed: ${latest.speedMetersPerSec?.toFixed(1) ?? '0.0'} m/s`,
-          )
+          .bindTooltip(liveDetail)
+          .bindPopup(liveDetail)
           .on('mouseover', () => onHoverParticipant(track.userId))
           .on('mouseout', () => onHoverParticipant(null))
           .on('click', () => onSelectParticipant(track.userId))
@@ -309,9 +446,14 @@ export function SessionMap({
       }
 
       // Timeline scrubber marker along the path
-      if (cursorTimestampMs !== null && track.samples.length > 0) {
-        const atTime = findSampleAtTimestamp(track.samples, cursorTimestampMs);
-        if (atTime) {
+      if (cursorTimestampMs !== null && geoSamples.length > 0) {
+        const atTime = findSampleAtTimestamp(geoSamples, cursorTimestampMs);
+        if (atTime?.location?.coordinates) {
+          const cursorDetail = buildPointTooltipHtml(
+            `${safeName} @ ${new Date(atTime.recordedAt).toLocaleTimeString()}`,
+            atTime,
+            deviceText,
+          );
           const icon = L.divIcon({
             className: 'timeline-marker-wrapper',
             html: `<div class="timeline-marker-pin${isHighlighted ? ' highlighted' : ''}" style="background:${color}"><span>●</span></div>`,
@@ -322,9 +464,8 @@ export function SessionMap({
           L.marker([atTime.location.coordinates[1], atTime.location.coordinates[0]], {
             icon,
           })
-            .bindTooltip(
-              `${safeName} @ ${new Date(atTime.recordedAt).toLocaleTimeString()}`,
-            )
+            .bindTooltip(cursorDetail)
+            .bindPopup(cursorDetail)
             .on('mouseover', () => onHoverParticipant(track.userId))
             .on('mouseout', () => onHoverParticipant(null))
             .on('click', () => onSelectParticipant(track.userId))
@@ -354,5 +495,86 @@ export function SessionMap({
     onHoverParticipant,
   ]);
 
-  return <div ref={containerRef} className="leaflet-map" />;
+  return (
+    <div className="leaflet-map-host">
+      <div ref={containerRef} className="leaflet-map" />
+      {localOnlyTracks.length > 0 && (() => {
+        const allLocal = localOnlyTracks.flatMap((t) => t.samples);
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const s of allLocal) {
+          if (s.x! < minX) minX = s.x!;
+          if (s.x! > maxX) maxX = s.x!;
+          if (s.y! < minY) minY = s.y!;
+          if (s.y! > maxY) maxY = s.y!;
+        }
+        const spanX = Math.max(1, maxX - minX);
+        const spanY = Math.max(1, maxY - minY);
+        const pad = 16;
+        const w = 220;
+        const h = 150;
+        const toSvgX = (x: number) => pad + ((x - minX) / spanX) * (w - pad * 2);
+        const toSvgY = (y: number) => h - pad - ((y - minY) / spanY) * (h - pad * 2);
+
+        return (
+          <div className="local-xyz-overlay">
+            <div className="local-xyz-header">
+              <strong>Local 3D (X/Y/Z) Plot</strong>
+              <span className="point-source-badge source-uwb">UWB / Local</span>
+            </div>
+            <svg viewBox={`0 0 ${w} ${h}`} className="local-xyz-svg">
+              <rect x="0" y="0" width={w} height={h} fill="#020617" rx="6" />
+              <line x1={pad} y1={h - pad} x2={w - pad} y2={h - pad} stroke="#334155" strokeWidth="1" />
+              <line x1={pad} y1={pad} x2={pad} y2={h - pad} stroke="#334155" strokeWidth="1" />
+              {localOnlyTracks.map(({ track, color, samples }) => {
+                const polyPts = samples
+                  .map((s) => `${toSvgX(s.x!).toFixed(1)},${toSvgY(s.y!).toFixed(1)}`)
+                  .join(' ');
+                const active =
+                  cursorTimestampMs !== null
+                    ? findSampleAtTimestamp(samples, cursorTimestampMs)
+                    : samples[samples.length - 1];
+                return (
+                  <g key={track.userId} onClick={() => onSelectParticipant(track.userId)}>
+                    {samples.length >= 2 && (
+                      <polyline
+                        points={polyPts}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth="2"
+                        strokeOpacity="0.85"
+                      />
+                    )}
+                    {samples.map((s) => {
+                      const srcLabel = formatPointSourceLabel(s.source, s.sourceType, true);
+                      return (
+                        <circle
+                          key={s.id}
+                          cx={toSvgX(s.x!)}
+                          cy={toSvgY(s.y!)}
+                          r={active?.id === s.id ? 5 : 3}
+                          fill={color}
+                          stroke={active?.id === s.id ? '#ffffff' : sourceRingColor(s, color)}
+                          strokeWidth={active?.id === s.id ? 2 : 1}
+                        >
+                          <title>
+                            {`${track.displayName} • Source: ${srcLabel} • X:${s.x!.toFixed(2)}m Y:${s.y!.toFixed(2)}m Z:${s.z!.toFixed(2)}m @ ${new Date(s.recordedAt).toLocaleTimeString()}`}
+                          </title>
+                        </circle>
+                      );
+                    })}
+                  </g>
+                );
+              })}
+            </svg>
+            <div className="muted">
+              X: {minX.toFixed(1)}..{maxX.toFixed(1)}m • Y: {minY.toFixed(1)}..{maxY.toFixed(1)}m
+            </div>
+          </div>
+        );
+      })()}
+    </div>
+  );
 }

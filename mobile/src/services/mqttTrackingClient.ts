@@ -161,6 +161,7 @@ export class MobileMqttTrackingClient {
   /**
    * Publishes a batch of mobile telemetry samples as compact shortened-key UTF-8 JSON
    * `track_point` payloads (see `mqtt.md`) on `usertracking/<userId>`.
+   * Tags Kalman-derived points with `source: "kf"`.
    * Returns true if published over the live MQTT WebSocket, false if disconnected.
    */
   publishUserTrackingSamples(
@@ -173,6 +174,18 @@ export class MobileMqttTrackingClient {
     const topic = userTrackingTopic(userId);
     for (const s of samples) {
       const tsMs = s.recordedAt ? new Date(s.recordedAt).getTime() : Date.now();
+      const isKalman =
+        s.source === 'kf' ||
+        s.metadata?.kalmanFiltered === true ||
+        s.metadata?.kalmanInterpolated === true;
+      const resolvedSource = isKalman
+        ? 'kf'
+        : s.source
+          ? s.source
+          : s.sourceType === 'ble_gnss' || s.sourceType === 'ble_gps'
+            ? 'ble'
+            : 'gps';
+
       const jsonPayload = encodeUserTrackPointJson(
         {
           event_id: s.sessionId && !s.sessionId.startsWith('local-') ? s.sessionId : undefined,
@@ -181,11 +194,14 @@ export class MobileMqttTrackingClient {
           lat: s.latitude,
           lon: s.longitude,
           alt_m: s.altitudeMeters ?? 0,
-          accuracy_m: s.accuracyMeters ?? 5,
+          x: s.x,
+          y: s.y,
+          z: s.z,
+          accuracy_m: s.accuracyMeters,
           fix_quality: 1,
           satellites: s.satellites,
           speed_mps: s.speedMetersPerSec,
-          source: s.sourceType === 'ble_gnss' || s.sourceType === 'ble_gps' ? 'ble' : 'gps',
+          source: resolvedSource,
         },
         { compact: true },
       );

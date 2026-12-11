@@ -362,26 +362,32 @@ export default function App() {
     try {
       for (const item of pending) {
         const { session, meta, samples } = item;
-        const payloads: TelemetryIngestPayload[] = samples.map((s) => ({
-          deviceId: s.deviceId,
-          deviceName: s.deviceName,
-          sourceType: s.sourceType,
-          protocol: s.protocol,
-          sessionId: session.id,
-          userId: s.userId,
-          userDisplayName: s.userDisplayName,
-          activityType: session.activityType,
-          entityId: s.entityId,
-          latitude: s.location.coordinates[1],
-          longitude: s.location.coordinates[0],
-          altitudeMeters: s.altitudeMeters,
-          accuracyMeters: s.accuracyMeters,
-          speedMetersPerSec: s.speedMetersPerSec,
-          headingDegrees: s.headingDegrees,
-          satellites: s.satellites,
-          hdop: s.hdop,
-          recordedAt: s.recordedAt,
-        }));
+        const payloads: TelemetryIngestPayload[] = samples
+          .filter((s) => Boolean(s.location?.coordinates))
+          .map((s) => ({
+            deviceId: s.deviceId,
+            deviceName: s.deviceName,
+            sourceType: s.sourceType,
+            source: s.source,
+            protocol: s.protocol,
+            sessionId: session.id,
+            userId: s.userId,
+            userDisplayName: s.userDisplayName,
+            activityType: session.activityType,
+            entityId: s.entityId,
+            latitude: s.location!.coordinates[1],
+            longitude: s.location!.coordinates[0],
+            altitudeMeters: s.altitudeMeters,
+            x: s.x,
+            y: s.y,
+            z: s.z,
+            accuracyMeters: s.accuracyMeters,
+            speedMetersPerSec: s.speedMetersPerSec,
+            headingDegrees: s.headingDegrees,
+            satellites: s.satellites,
+            hdop: s.hdop,
+            recordedAt: s.recordedAt,
+          }));
 
         if (session.id.startsWith('local-')) {
           const remote = await clientRef.current.createSession({
@@ -899,27 +905,33 @@ export default function App() {
           );
 
           if (!verification.matched) {
-            const fullPayloads: TelemetryIngestPayload[] = localSamples.map((s) => ({
-              deviceId: s.deviceId,
-              deviceName: s.deviceName,
-              sourceType: s.sourceType,
-              protocol: s.protocol,
-              sessionId: sess.id,
-              userId: s.userId,
-              userDisplayName: s.userDisplayName,
-              activityType: sess.activityType,
-              entityId: s.entityId,
-              latitude: s.location.coordinates[1],
-              longitude: s.location.coordinates[0],
-              altitudeMeters: s.altitudeMeters,
-              accuracyMeters: s.accuracyMeters,
-              speedMetersPerSec: s.speedMetersPerSec,
-              headingDegrees: s.headingDegrees,
-              satellites: s.satellites,
-              hdop: s.hdop,
-              recordedAt: s.recordedAt,
-              metadata: { kalmanFiltered: true },
-            }));
+            const fullPayloads: TelemetryIngestPayload[] = localSamples
+              .filter((s) => Boolean(s.location?.coordinates))
+              .map((s) => ({
+                deviceId: s.deviceId,
+                deviceName: s.deviceName,
+                sourceType: s.sourceType,
+                source: s.source ?? 'kf',
+                protocol: s.protocol,
+                sessionId: sess.id,
+                userId: s.userId,
+                userDisplayName: s.userDisplayName,
+                activityType: sess.activityType,
+                entityId: s.entityId,
+                latitude: s.location!.coordinates[1],
+                longitude: s.location!.coordinates[0],
+                altitudeMeters: s.altitudeMeters,
+                x: s.x,
+                y: s.y,
+                z: s.z,
+                accuracyMeters: s.accuracyMeters,
+                speedMetersPerSec: s.speedMetersPerSec,
+                headingDegrees: s.headingDegrees,
+                satellites: s.satellites,
+                hdop: s.hdop,
+                recordedAt: s.recordedAt,
+                metadata: { kalmanFiltered: (s.source ?? 'kf') === 'kf' },
+              }));
             for (let i = 0; i < fullPayloads.length; i += 400) {
               await clientRef.current.reconcileSessionTelemetry(
                 sess.id,

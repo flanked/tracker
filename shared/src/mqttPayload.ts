@@ -26,6 +26,9 @@ export const MQTT_SHORT_KEY_MAP = {
   lat: 'la',
   lon: 'lo',
   alt_m: 'al',
+  x: 'x',
+  y: 'y',
+  z: 'z',
   accuracy_m: 'ac',
   fix_quality: 'fq',
   satellites: 'sa',
@@ -38,35 +41,44 @@ export const MQTT_SHORT_KEY_MAP = {
 } as const;
 
 export interface MqttTrackPoint {
-  type: 'track_point';
+  type?: 'track_point';
   event_id?: string;
   device_id?: string;
   user_id?: string;
   timestamp_ms: number;
-  lat: number;
-  lon: number;
-  alt_m: number;
-  accuracy_m: number;
+  /** Geographic WGS-84 coordinates (all 3 of lat, lon, alt_m required unless x, y, z are provided) */
+  lat?: number;
+  lon?: number;
+  alt_m?: number;
+  /** Local 3D Cartesian coordinates in meters (e.g. UWB; all 3 of x, y, z required unless lat, lon, alt_m are provided) */
+  x?: number;
+  y?: number;
+  z?: number;
+  accuracy_m?: number;
   fix_quality?: number;
   satellites?: number;
   speed_mps?: number;
   rssi?: number;
   receiver_id?: string;
+  /** Fix origin: `gps`, `uwb`, `kf` (Kalman-filtered), `ble`, `mqtt`, `phone`, `wear_os`, `apple_watch`, etc. */
   source?: string;
   received_at_ms?: number;
   seen_by?: string[];
 }
 
 export interface MqttCompactTrackPoint {
-  tp: 'track_point';
+  tp?: 'track_point';
   ev?: string;
   d?: string;
   u?: string;
   t: number;
-  la: number;
-  lo: number;
-  al: number;
-  ac: number;
+  la?: number;
+  lo?: number;
+  al?: number;
+  x?: number;
+  y?: number;
+  z?: number;
+  ac?: number;
   fq?: number;
   sa?: number;
   sp?: number;
@@ -78,8 +90,10 @@ export interface MqttCompactTrackPoint {
 }
 
 export interface EncodeTrackPointOptions {
-  /** When true, emits shortened keys (`tp`, `u`/`d`, `t`, `la`, `lo`, `al`, `ac`, ...) for smaller payloads */
+  /** When true, emits shortened keys (`tp`, `u`/`d`, `t`, `la`, `lo`, `al`, `x`, `y`, `z`, `sr`, ...) for smaller payloads */
   compact?: boolean;
+  /** When true, omits the optional `type`/`tp` field for minimal partial payloads */
+  omitType?: boolean;
 }
 
 function roundNum(value: number, decimals: number): number {
@@ -87,48 +101,103 @@ function roundNum(value: number, decimals: number): number {
   return Math.round(value * factor) / factor;
 }
 
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+export function validateTrackPointMetrics(
+  input: Omit<MqttTrackPoint, 'type'>,
+  requireIdentity = true,
+): { hasGeo: boolean; hasLocal: boolean } {
+  if (!isFiniteNum(input.timestamp_ms) || input.timestamp_ms <= 0) {
+    throw new Error('TrackPoint JSON requires a valid timestamp_ms (t).');
+  }
+  if (requireIdentity && !input.user_id?.trim() && !input.device_id?.trim()) {
+    throw new Error('TrackPoint JSON requires user_id (u) or device_id (d).');
+  }
+
+  const hasGeo =
+    isFiniteNum(input.lat) &&
+    isFiniteNum(input.lon) &&
+    isFiniteNum(input.alt_m) &&
+    input.lat >= -90 &&
+    input.lat <= 90 &&
+    input.lon >= -180 &&
+    input.lon <= 180;
+
+  const hasLocal =
+    isFiniteNum(input.x) && isFiniteNum(input.y) && isFiniteNum(input.z);
+
+  if (!hasGeo && !hasLocal) {
+    throw new Error(
+      'TrackPoint JSON requires either (lat, lon, alt_m) or (x, y, z) coordinates.',
+    );
+  }
+  return { hasGeo, hasLocal };
+}
+
 export function toFullTrackPoint(
   input: Omit<MqttTrackPoint, 'type'>,
+  opts?: { omitType?: boolean; requireIdentity?: boolean },
 ): MqttTrackPoint {
+  const { hasGeo, hasLocal } = validateTrackPointMetrics(
+    input,
+    opts?.requireIdentity ?? true,
+  );
   const out: MqttTrackPoint = {
-    type: 'track_point',
+    ...(opts?.omitType ? {} : { type: 'track_point' as const }),
     timestamp_ms: Math.round(input.timestamp_ms),
-    lat: roundNum(input.lat, 7),
-    lon: roundNum(input.lon, 7),
-    alt_m: roundNum(input.alt_m, 2),
-    accuracy_m: roundNum(Math.max(0, input.accuracy_m), 2),
   };
   if (input.event_id) out.event_id = input.event_id;
   if (input.device_id) out.device_id = input.device_id;
   if (input.user_id) out.user_id = input.user_id;
-  if (input.fix_quality !== undefined) out.fix_quality = Math.round(input.fix_quality);
-  if (input.satellites !== undefined) out.satellites = Math.round(input.satellites);
-  if (input.speed_mps !== undefined && Number.isFinite(input.speed_mps)) {
+  if (hasGeo) {
+    out.lat = roundNum(input.lat!, 7);
+    out.lon = roundNum(input.lon!, 7);
+    out.alt_m = roundNum(input.alt_m!, 2);
+  }
+  if (hasLocal) {
+    out.x = roundNum(input.x!, 3);
+    out.y = roundNum(input.y!, 3);
+    out.z = roundNum(input.z!, 3);
+  }
+  if (isFiniteNum(input.accuracy_m)) {
+    out.accuracy_m = roundNum(Math.max(0, input.accuracy_m), 2);
+  }
+  if (isFiniteNum(input.fix_quality)) out.fix_quality = Math.round(input.fix_quality);
+  if (isFiniteNum(input.satellites)) out.satellites = Math.round(input.satellites);
+  if (isFiniteNum(input.speed_mps)) {
     out.speed_mps = roundNum(Math.max(0, input.speed_mps), 2);
   }
-  if (input.rssi !== undefined) out.rssi = Math.round(input.rssi);
+  if (isFiniteNum(input.rssi)) out.rssi = Math.round(input.rssi);
   if (input.receiver_id) out.receiver_id = input.receiver_id;
   if (input.source) out.source = input.source;
-  if (input.received_at_ms !== undefined) out.received_at_ms = Math.round(input.received_at_ms);
+  if (isFiniteNum(input.received_at_ms)) {
+    out.received_at_ms = Math.round(input.received_at_ms);
+  }
   if (input.seen_by && input.seen_by.length > 0) out.seen_by = input.seen_by;
   return out;
 }
 
 export function toCompactTrackPoint(
   input: Omit<MqttTrackPoint, 'type'>,
+  opts?: { omitType?: boolean; requireIdentity?: boolean },
 ): MqttCompactTrackPoint {
-  const full = toFullTrackPoint(input);
+  const full = toFullTrackPoint(input, opts);
   const out: MqttCompactTrackPoint = {
-    tp: 'track_point',
+    ...(opts?.omitType ? {} : { tp: 'track_point' as const }),
     t: full.timestamp_ms,
-    la: full.lat,
-    lo: full.lon,
-    al: full.alt_m,
-    ac: full.accuracy_m,
   };
   if (full.event_id) out.ev = full.event_id;
   if (full.device_id) out.d = full.device_id;
   if (full.user_id) out.u = full.user_id;
+  if (full.lat !== undefined) out.la = full.lat;
+  if (full.lon !== undefined) out.lo = full.lon;
+  if (full.alt_m !== undefined) out.al = full.alt_m;
+  if (full.x !== undefined) out.x = full.x;
+  if (full.y !== undefined) out.y = full.y;
+  if (full.z !== undefined) out.z = full.z;
+  if (full.accuracy_m !== undefined) out.ac = full.accuracy_m;
   if (full.fix_quality !== undefined) out.fq = full.fix_quality;
   if (full.satellites !== undefined) out.sa = full.satellites;
   if (full.speed_mps !== undefined) out.sp = full.speed_mps;
@@ -145,7 +214,9 @@ export function encodeDeviceTrackPointJson(
   opts: EncodeTrackPointOptions = {},
 ): string {
   return JSON.stringify(
-    opts.compact ? toCompactTrackPoint(input) : toFullTrackPoint(input),
+    opts.compact
+      ? toCompactTrackPoint(input, { omitType: opts.omitType })
+      : toFullTrackPoint(input, { omitType: opts.omitType }),
   );
 }
 
@@ -154,32 +225,39 @@ export function encodeUserTrackPointJson(
   opts: EncodeTrackPointOptions = {},
 ): string {
   return JSON.stringify(
-    opts.compact ? toCompactTrackPoint(input) : toFullTrackPoint(input),
+    opts.compact
+      ? toCompactTrackPoint(input, { omitType: opts.omitType })
+      : toFullTrackPoint(input, { omitType: opts.omitType }),
   );
 }
 
 export function decodeTrackPointJson(
   raw: string | Record<string, unknown>,
+  opts?: { requireIdentity?: boolean },
 ): MqttTrackPoint {
   const obj =
     typeof raw === 'string'
       ? (JSON.parse(raw) as Record<string, unknown>)
       : raw;
 
-  const num = (k1: string, k2: string): number | undefined => {
-    const v = obj[k1] ?? obj[k2];
-    return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
+  const num = (...keys: string[]): number | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+    return undefined;
   };
-  const str = (k1: string, k2: string): string | undefined => {
-    const v = obj[k1] ?? obj[k2];
-    return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+  const str = (...keys: string[]): string | undefined => {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim()) return v.trim();
+    }
+    return undefined;
   };
 
-  const lat = num('lat', 'la');
-  const lon = num('lon', 'lo');
   const timestampMs = num('timestamp_ms', 't');
-  if (lat === undefined || lon === undefined || timestampMs === undefined) {
-    throw new Error('TrackPoint JSON requires lat/la, lon/lo, and timestamp_ms/t.');
+  if (timestampMs === undefined || timestampMs <= 0) {
+    throw new Error('TrackPoint JSON requires timestamp_ms (t).');
   }
 
   const seenRaw = obj.seen_by ?? obj.sb;
@@ -187,24 +265,30 @@ export function decodeTrackPointJson(
     ? seenRaw.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
     : undefined;
 
-  return toFullTrackPoint({
-    event_id: str('event_id', 'ev'),
-    device_id: str('device_id', 'd'),
-    user_id: str('user_id', 'u'),
-    timestamp_ms: timestampMs,
-    lat,
-    lon,
-    alt_m: num('alt_m', 'al') ?? 0,
-    accuracy_m: num('accuracy_m', 'ac') ?? 5,
-    fix_quality: num('fix_quality', 'fq'),
-    satellites: num('satellites', 'sa'),
-    speed_mps: num('speed_mps', 'sp'),
-    rssi: num('rssi', 'rs'),
-    receiver_id: str('receiver_id', 'rx'),
-    source: str('source', 'sr'),
-    received_at_ms: num('received_at_ms', 'rt'),
-    seen_by: seenBy,
-  });
+  return toFullTrackPoint(
+    {
+      event_id: str('event_id', 'ev'),
+      device_id: str('device_id', 'd'),
+      user_id: str('user_id', 'u'),
+      timestamp_ms: timestampMs,
+      lat: num('lat', 'la'),
+      lon: num('lon', 'lo'),
+      alt_m: num('alt_m', 'al'),
+      x: num('x', 'x_m'),
+      y: num('y', 'y_m'),
+      z: num('z', 'z_m'),
+      accuracy_m: num('accuracy_m', 'ac'),
+      fix_quality: num('fix_quality', 'fq'),
+      satellites: num('satellites', 'sa'),
+      speed_mps: num('speed_mps', 'sp'),
+      rssi: num('rssi', 'rs'),
+      receiver_id: str('receiver_id', 'rx'),
+      source: str('source', 'sr'),
+      received_at_ms: num('received_at_ms', 'rt'),
+      seen_by: seenBy,
+    },
+    { requireIdentity: opts?.requireIdentity ?? true },
+  );
 }
 
 // --- Pure Uint8Array UTF-8 & MQTT 3.1.1 Packet Encoders (Hermes / Browser / Node) ---

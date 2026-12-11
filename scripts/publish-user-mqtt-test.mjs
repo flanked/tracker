@@ -80,32 +80,53 @@ async function main() {
   });
   assert(mqttClient.connAckOk, `MQTT WS connect failed (code=${mqttClient.connAckCode})`);
 
-  // Publish 5 usertracking/<userId> JSON track_point entries for Test User in 5K Run (alternating full & shortened keys!)
+  // Capture baseline rejected count to verify incomplete payload rejection
+  const beforeStats = (await (await fetch(`${ROUTER_URL}/health`)).json()).stats;
+
+  // Publish 5 usertracking/<userId> JSON track_point entries for Test User in 5K Run
+  // mixing full keys, shortened keys, Kalman-filtered (`source: "kf"`), and minimal partial payloads!
   const runTopic = `usertracking/${hostUser.id}`;
   const runTimestamps = [];
   for (let i = 0; i < 5; i += 1) {
     const tsMs = runStartMs + 180_000 + i * 1000;
     runTimestamps.push(tsMs);
     const compact = i % 2 === 1;
-    const payload = encodeTrackPointJson(
-      {
-        event_id: SAMPLE_RUN_SESSION_ID,
-        user_id: hostUser.id,
-        timestamp_ms: tsMs,
-        lat: 43.6382 + i * 0.00004,
-        lon: -79.3834 - i * 0.00004,
-        alt_m: 78.5 + i * 0.2,
-        accuracy_m: 2.1,
-        fix_quality: 1,
-        satellites: 10,
-        speed_mps: 3.4,
-        source: 'gps',
-      },
-      { compact },
-    );
+    const isKf = i > 0;
+    const isMinimalPartial = i === 4;
+    const payload = isMinimalPartial
+      ? JSON.stringify({
+          u: hostUser.id,
+          t: tsMs,
+          la: 43.6382 + i * 0.00004,
+          lo: -79.3834 - i * 0.00004,
+          al: 78.5 + i * 0.2,
+          sr: 'kf',
+        })
+      : encodeTrackPointJson(
+          {
+            event_id: SAMPLE_RUN_SESSION_ID,
+            user_id: hostUser.id,
+            timestamp_ms: tsMs,
+            lat: 43.6382 + i * 0.00004,
+            lon: -79.3834 - i * 0.00004,
+            alt_m: 78.5 + i * 0.2,
+            accuracy_m: isKf ? 1.6 : 2.1,
+            fix_quality: 1,
+            satellites: 10,
+            speed_mps: 3.4,
+            source: isKf ? 'kf' : 'gps',
+          },
+          { compact },
+        );
     await mqttClient.publish(runTopic, payload, 1);
   }
-  console.log(`   Published 5 JSON track_point payloads (full + shortened keys) to ${runTopic} for 5K Run.`);
+  // Publish 1 incomplete payload (missing required alt_m and x/y/z) -> must be rejected by Go mqtt-router
+  await mqttClient.publish(
+    runTopic,
+    JSON.stringify({ u: hostUser.id, t: runStartMs + 190_000, la: 43.6382, lo: -79.3834 }),
+    1,
+  );
+  console.log(`   Published 5 valid (gps + kf + minimal partial) & 1 invalid (missing alt_m) payloads to ${runTopic} for 5K Run.`);
 
   // Publish 4 usertracking/<userId> JSON track_point entries for EACH current user in BMO Field Soccer
   const soccerTimestamps = [];
@@ -128,7 +149,7 @@ async function main() {
           fix_quality: 1,
           satellites: 9,
           speed_mps: 4.1 + uIdx * 0.3,
-          source: 'gps',
+          source: i === 0 ? 'gps' : 'kf',
         },
         { compact },
       );
@@ -150,20 +171,38 @@ async function main() {
   ]);
 
   const runSamples = afterRun.json.tracks.find((t) => t.userId === hostUser.id)?.samples ?? [];
-  const runTsSet = new Set(runSamples.map((s) => new Date(s.recordedAt).getTime()));
-  for (const ts of runTimestamps) {
-    assert(runTsSet.has(ts), `Missing routed 5K Run point at ${ts}`);
+  const runByTs = new Map(runSamples.map((s) => [new Date(s.recordedAt).getTime(), s]));
+  for (let i = 0; i < runTimestamps.length; i += 1) {
+    const ts = runTimestamps[i];
+    const s = runByTs.get(ts);
+    assert(s, `Missing routed 5K Run point at ${ts}`);
+    const expectedSource = i === 0 ? 'gps' : 'kf';
+    assert(
+      s.source === expectedSource,
+      `Expected 5K Run point ${i} source="${expectedSource}", got "${s.source}"`,
+    );
   }
+  assert(
+    flushJson.stats.rejectedPoints >= beforeStats.rejectedPoints + 1,
+    `Expected incomplete payload (missing alt_m) to increment rejectedPoints (before=${beforeStats.rejectedPoints}, after=${flushJson.stats.rejectedPoints})`,
+  );
 
   for (const u of soccerUsers) {
     const samples = afterSoccer.json.tracks.find((t) => t.userId === u.userId)?.samples ?? [];
-    const tsSet = new Set(samples.map((s) => new Date(s.recordedAt).getTime()));
-    for (const ts of soccerTimestamps) {
-      assert(tsSet.has(ts), `Missing routed BMO Soccer point for ${u.displayName} at ${ts}`);
+    const byTs = new Map(samples.map((s) => [new Date(s.recordedAt).getTime(), s]));
+    for (let i = 0; i < soccerTimestamps.length; i += 1) {
+      const ts = soccerTimestamps[i];
+      const s = byTs.get(ts);
+      assert(s, `Missing routed BMO Soccer point for ${u.displayName} at ${ts}`);
+      const expectedSource = i === 0 ? 'gps' : 'kf';
+      assert(
+        s.source === expectedSource,
+        `Expected BMO Soccer point ${i} for ${u.displayName} source="${expectedSource}", got "${s.source}"`,
+      );
     }
   }
 
-  console.log('PASS: All full-key & shortened-key usertracking/<userId> JSON track_point messages routed and verified!');
+  console.log('PASS: All gps, kf (Kalman), partial, full-key & shortened-key usertracking/<userId> JSON track_point messages routed and verified (and incomplete payload rejected)!');
 }
 
 main().catch((err) => {

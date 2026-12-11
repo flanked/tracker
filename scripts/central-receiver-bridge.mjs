@@ -156,20 +156,36 @@ export function encodeMqttDisconnect(protocolVersion = 5) {
  * Encodes a UTF-8 JSON `track_point` payload matching `mqtt.md` & `multitracking/mqtt.md`.
  * Supports full keys (default) or shortened keys (`compact: true`) for smaller payloads.
  */
-export function encodeTrackPointJson(input, { compact = false } = {}) {
+export function encodeTrackPointJson(input, { compact = false, omitType = false } = {}) {
   const round = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
+  const hasGeo =
+    typeof input.lat === 'number' &&
+    typeof input.lon === 'number' &&
+    typeof input.alt_m === 'number';
+  const hasLocal =
+    typeof input.x === 'number' &&
+    typeof input.y === 'number' &&
+    typeof input.z === 'number';
+
   if (compact) {
     const out = {
-      tp: 'track_point',
+      ...(omitType ? {} : { tp: 'track_point' }),
       t: Math.round(input.timestamp_ms),
-      la: round(input.lat, 7),
-      lo: round(input.lon, 7),
-      al: round(input.alt_m ?? 0, 2),
-      ac: round(Math.max(0, input.accuracy_m ?? 5), 2),
     };
     if (input.event_id) out.ev = input.event_id;
     if (input.device_id) out.d = input.device_id;
     if (input.user_id) out.u = input.user_id;
+    if (hasGeo) {
+      out.la = round(input.lat, 7);
+      out.lo = round(input.lon, 7);
+      out.al = round(input.alt_m, 2);
+    }
+    if (hasLocal) {
+      out.x = round(input.x, 3);
+      out.y = round(input.y, 3);
+      out.z = round(input.z, 3);
+    }
+    if (input.accuracy_m !== undefined) out.ac = round(Math.max(0, input.accuracy_m), 2);
     if (input.fix_quality !== undefined) out.fq = Math.round(input.fix_quality);
     if (input.satellites !== undefined) out.sa = Math.round(input.satellites);
     if (input.speed_mps !== undefined) out.sp = round(input.speed_mps, 2);
@@ -181,15 +197,28 @@ export function encodeTrackPointJson(input, { compact = false } = {}) {
     return JSON.stringify(out);
   }
   const out = {
-    type: 'track_point',
+    ...(omitType ? {} : { type: 'track_point' }),
     ...(input.event_id ? { event_id: input.event_id } : {}),
     ...(input.device_id ? { device_id: input.device_id } : {}),
     ...(input.user_id ? { user_id: input.user_id } : {}),
     timestamp_ms: Math.round(input.timestamp_ms),
-    lat: round(input.lat, 7),
-    lon: round(input.lon, 7),
-    alt_m: round(input.alt_m ?? 0, 2),
-    accuracy_m: round(Math.max(0, input.accuracy_m ?? 5), 2),
+    ...(hasGeo
+      ? {
+          lat: round(input.lat, 7),
+          lon: round(input.lon, 7),
+          alt_m: round(input.alt_m, 2),
+        }
+      : {}),
+    ...(hasLocal
+      ? {
+          x: round(input.x, 3),
+          y: round(input.y, 3),
+          z: round(input.z, 3),
+        }
+      : {}),
+    ...(input.accuracy_m !== undefined
+      ? { accuracy_m: round(Math.max(0, input.accuracy_m), 2) }
+      : {}),
     ...(input.fix_quality !== undefined ? { fix_quality: Math.round(input.fix_quality) } : {}),
     ...(input.satellites !== undefined ? { satellites: Math.round(input.satellites) } : {}),
     ...(input.speed_mps !== undefined ? { speed_mps: round(input.speed_mps, 2) } : {}),

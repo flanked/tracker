@@ -112,22 +112,58 @@ Uses the exact same shared GPS schema, replacing `device_id` (`d`) with **`user_
 }
 ```
 
-### Shortened-Key JSON Example (User Tracking — Compact, Default on Mobile)
+### Shortened-Key JSON Example (User Tracking — Compact, Kalman-Filtered Default on Mobile)
+
+When a mobile device (or watch) uses its 10 Hz Kalman filter / IMU fusion to derive or interpolate a location, it tags the packet with **`"source": "kf"`** (shortened **`"sr": "kf"`**):
 
 ```json
 {
   "tp": "track_point",
   "ev": "675100000000000000000002",
   "u": "6b138b542685d68d2917973b",
-  "t": 1765421001000,
-  "la": 37.774939,
-  "lo": -122.419428,
+  "t": 1765421001100,
+  "la": 37.774942,
+  "lo": -122.419425,
   "al": 12.4,
-  "ac": 1.8,
-  "fq": 1,
-  "sa": 9,
-  "sp": 3.6,
-  "sr": "gps"
+  "ac": 1.6,
+  "sp": 3.7,
+  "sr": "kf"
+}
+```
+
+### Partial / Minimal Payloads (GNSS or Local 3D `x / y / z`)
+
+The JSON payload does **not** need to be complete to be accepted, stored, and displayed. Every field except the required location metrics and identity is optional:
+
+- **Required metrics:**
+  1. **Identity:** `user_id` (`u`) for user tracking **or** `device_id` (`d`) for device tracking (falls back to topic segment when present).
+  2. **Timestamp:** `timestamp_ms` (`t`).
+  3. **Coordinates (either Geographic OR Local 3D):**
+     - **Geographic (GNSS):** `lat` (`la`), `lon` (`lo`), **and** `alt_m` (`al`), **OR**
+     - **Local 3D (UWB / Indoor):** `x`, `y`, **and** `z` (in meters).
+- **All other fields** (`type`/`tp`, `event_id`/`ev`, `accuracy_m`/`ac`, `fix_quality`/`fq`, `satellites`/`sa`, `speed_mps`/`sp`, `rssi`/`rs`, `receiver_id`/`rx`, `source`/`sr`, `received_at_ms`/`rt`, `seen_by`/`sb`) are **optional**.
+
+**Minimal partial GNSS payload (Kalman-filtered):**
+```json
+{
+  "u": "6b138b542685d68d2917973b",
+  "t": 1765421001200,
+  "la": 37.774945,
+  "lo": -122.419421,
+  "al": 12.4,
+  "sr": "kf"
+}
+```
+
+**Minimal partial UWB / Local 3D (`x, y, z`) payload:**
+```json
+{
+  "d": "UWB-TAG-01",
+  "t": 1765421001300,
+  "x": 14.25,
+  "y": 8.60,
+  "z": 1.35,
+  "sr": "uwb"
 }
 ```
 
@@ -137,25 +173,28 @@ Uses the exact same shared GPS schema, replacing `device_id` (`d`) with **`user_
 
 The Go `mqtt-router` and TypeScript `@tracking/shared` codecs accept **either** the full key or the shortened key for every field (and even mixed objects):
 
-| Full Key | Short Key | JSON Type | Scope | Description |
+| Full Key | Short Key | JSON Type | Requirement | Description |
 | --- | --- | --- | --- | --- |
-| `type` | `tp` | `string` | Shared | Always `"track_point"` (optional on ingest; defaults to `"track_point"`). |
-| `event_id` | `ev` | `string` | Optional | Upstream event/session identifier (if a valid MongoDB session ID, also used for routing; external event labels like `"evt-race-2026"` are stored as metadata while routing uses timestamp range). |
-| `device_id` | `d` | `string` | Device tracking | Tracker hardware ID (e.g. 12-char uppercase hex MAC/system ID `"DCA6321F4E9B"` or tracker ID). Falls back to 3rd topic segment if omitted. |
-| `user_id` | `u` | `string` | User tracking | Authenticated user UID (MongoDB ObjectId hex string). Falls back to 2nd topic segment (`usertracking/<user_id>`) if omitted. |
-| `timestamp_ms` | `t` | `int64` | Required | Fix timestamp in UTC Unix epoch milliseconds. Deduplication key per session is `(device_id/user_id, timestamp_ms)`. |
-| `lat` | `la` | `float64` | Required | WGS-84 latitude in decimal degrees (or UWB relative Y fallback). |
-| `lon` | `lo` | `float64` | Required | WGS-84 longitude in decimal degrees (or UWB relative X fallback). |
-| `alt_m` | `al` | `float64` | Required (default `0`) | Altitude in meters above sea level (or UWB Z). |
-| `accuracy_m` | `ac` | `float64` | Required (default `5`) | Estimated horizontal fix accuracy in meters. |
+| `type` | `tp` | `string` | Optional | `"track_point"` (defaults to `"track_point"` when omitted). |
+| `event_id` | `ev` | `string` | Optional | Upstream event/session identifier (stored as metadata; routing uses timestamp range). |
+| `device_id` | `d` | `string` | Required (device) | Tracker hardware ID (e.g. `"DCA6321F4E9B"` or `"UWB-TAG-01"`). Falls back to 3rd topic segment if omitted. |
+| `user_id` | `u` | `string` | Required (user) | Authenticated user UID (MongoDB ObjectId hex string). Falls back to 2nd topic segment (`usertracking/<user_id>`) if omitted. |
+| `timestamp_ms` | `t` | `int64` | **Required** | Fix timestamp in UTC Unix epoch milliseconds. Deduplication key per session is `(device_id/user_id, timestamp_ms)`. |
+| `lat` | `la` | `float64` | **Required (GNSS)** | WGS-84 latitude in decimal degrees (`[-90, 90]`). Required with `lon` + `alt_m` unless `x, y, z` are provided. |
+| `lon` | `lo` | `float64` | **Required (GNSS)** | WGS-84 longitude in decimal degrees (`[-180, 180]`). Required with `lat` + `alt_m` unless `x, y, z` are provided. |
+| `alt_m` | `al` | `float64` | **Required (GNSS)** | Altitude in meters above sea level. Required with `lat` + `lon` unless `x, y, z` are provided (`0` is valid). |
+| `x` | `x` | `float64` | **Required (Local 3D)** | Local/UWB X coordinate in meters (alias `x_m`). Required with `y` + `z` unless `lat, lon, alt_m` are provided. |
+| `y` | `y` | `float64` | **Required (Local 3D)** | Local/UWB Y coordinate in meters (alias `y_m`). Required with `x` + `z` unless `lat, lon, alt_m` are provided. |
+| `z` | `z` | `float64` | **Required (Local 3D)** | Local/UWB Z coordinate in meters (alias `z_m`). Required with `x` + `y` unless `lat, lon, alt_m` are provided. |
+| `accuracy_m` | `ac` | `float64` | Optional | Estimated horizontal fix accuracy in meters. |
 | `fix_quality` | `fq` | `uint8` | Optional | GNSS fix quality (`0` = no fix, `1` = GPS, `2` = DGPS, `4` = RTK fixed, `5` = RTK float). |
 | `satellites` | `sa` | `uint8` | Optional | Number of GNSS satellites used in the fix. |
 | `speed_mps` | `sp` | `float64` | Optional | Ground speed in meters/second. |
-| `rssi` | `rs` | `int8` | Device optional | Strongest BLE signal strength in dBm after Central's 1 s merge. |
-| `receiver_id` | `rx` | `string` | Device optional | Edge receiver ID that observed the strongest `rssi`. |
-| `source` | `sr` | `string` | Optional | Origin of the fix: `"ble"`, `"mqtt"`, `"gps"`, `"uwb"`, `"phone"`, `"wear_os"`, `"apple_watch"`. |
-| `received_at_ms` | `rt` | `int64` | Device optional | Edge/Central receiver ingest timestamp in UTC epoch milliseconds. |
-| `seen_by` | `sb` | `string[]` | Device optional | All receiver IDs that observed `(device_id, timestamp_ms)` within Central's merge window. |
+| `rssi` | `rs` | `int8` | Optional (device) | Strongest BLE signal strength in dBm after Central's 1 s merge. |
+| `receiver_id` | `rx` | `string` | Optional (device) | Edge receiver ID that observed the strongest `rssi`. |
+| `source` | `sr` | `string` | Optional | Fix origin displayed in the frontend UI: `"gps"`, `"uwb"`, **`"kf"`** (Kalman-filtered / IMU-interpolated), `"ble"`, `"mqtt"`, `"phone"`, `"wear_os"`, `"apple_watch"`, or custom sensor label. |
+| `received_at_ms` | `rt` | `int64` | Optional (device) | Edge/Central receiver ingest timestamp in UTC epoch milliseconds. |
+| `seen_by` | `sb` | `string[]` | Optional (device) | All receiver IDs that observed `(device_id, timestamp_ms)` within Central's merge window. |
 
 *(Batching: Publishing a JSON array `[ { ... }, { ... } ]` to `devicetracking/<device_profile_id>` or `usertracking/<user_id>` is also supported.)*
 

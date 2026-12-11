@@ -7,6 +7,20 @@ export type DeviceSourceType =
   | 'phone'
   | 'simulator';
 
+export type PointLocationSource =
+  | 'gps'
+  | 'uwb'
+  | 'kf'
+  | 'ble'
+  | 'mqtt'
+  | 'phone'
+  | 'wear_os'
+  | 'apple_watch'
+  | 'simulator'
+  | (string & {});
+
+export type PointSourceBadgeKind = 'kf' | 'gps' | 'uwb' | 'ble' | 'other';
+
 export type DeviceProtocol =
   | 'wearable_data_layer'
   | 'watch_connectivity'
@@ -342,6 +356,8 @@ export interface TelemetryIngestPayload {
   deviceId: string;
   deviceName?: string;
   sourceType: DeviceSourceType;
+  /** Fine-grained point fix origin (`gps`, `uwb`, `kf` for Kalman-filtered, `ble`, etc.) */
+  source?: PointLocationSource;
   protocol?: DeviceProtocol;
   sessionId?: string;
   userId?: string;
@@ -352,6 +368,10 @@ export interface TelemetryIngestPayload {
   latitude: number;
   longitude: number;
   altitudeMeters?: number;
+  /** Optional local 3D Cartesian coordinates (e.g. UWB X/Y/Z in meters) */
+  x?: number;
+  y?: number;
+  z?: number;
   accuracyMeters?: number;
   speedMetersPerSec?: number;
   headingDegrees?: number;
@@ -374,14 +394,18 @@ export interface TrackedDeviceSnapshot {
   deviceId: string;
   deviceName: string;
   sourceType: DeviceSourceType;
+  source?: PointLocationSource;
   protocol?: DeviceProtocol;
   sessionId?: string;
   userId?: string;
   userDisplayName?: string;
   entityId: string;
   entityKind: TrackedEntityKind;
-  location: GeoJsonPoint;
+  location?: GeoJsonPoint;
   altitudeMeters?: number;
+  x?: number;
+  y?: number;
+  z?: number;
   accuracyMeters?: number;
   speedMetersPerSec?: number;
   headingDegrees?: number;
@@ -401,14 +425,24 @@ export interface PositionHistorySample {
   deviceName?: string;
   entityId: string;
   sourceType: DeviceSourceType;
+  /** Fine-grained point fix origin (`gps`, `uwb`, `kf`, `ble`, etc.) */
+  source?: PointLocationSource;
   protocol?: DeviceProtocol;
-  location: GeoJsonPoint;
+  location?: GeoJsonPoint;
   altitudeMeters?: number;
+  /** Optional local 3D Cartesian coordinates (e.g. UWB X/Y/Z in meters) */
+  x?: number;
+  y?: number;
+  z?: number;
   accuracyMeters?: number;
   speedMetersPerSec?: number;
   headingDegrees?: number;
   satellites?: number;
   hdop?: number;
+  fixQuality?: number;
+  rssi?: number;
+  receiverId?: string;
+  seenBy?: string[];
   recordedAt: string;
 }
 
@@ -1155,6 +1189,132 @@ export function formatSourceLabel(sourceType: DeviceSourceType): string {
   }
 }
 
+export function hasSampleLocalCoords(sample?: {
+  x?: number;
+  y?: number;
+  z?: number;
+} | null): boolean {
+  return Boolean(
+    sample &&
+      typeof sample.x === 'number' &&
+      Number.isFinite(sample.x) &&
+      typeof sample.y === 'number' &&
+      Number.isFinite(sample.y) &&
+      typeof sample.z === 'number' &&
+      Number.isFinite(sample.z),
+  );
+}
+
+/**
+ * Formats an individual tracking point's origin for UI display
+ * (e.g., `Kalman Filtered`, `GPS`, `UWB`, `BLE`, or device fallback).
+ */
+export function formatPointSourceLabel(
+  source?: string | null,
+  sourceType?: DeviceSourceType,
+  hasLocalCoords = false,
+): string {
+  const norm = (source ?? '').trim().toLowerCase();
+  switch (norm) {
+    case 'kf':
+    case 'kalman':
+    case 'kalman_filter':
+    case 'kalman_filtered':
+      return 'Kalman Filtered';
+    case 'gps':
+    case 'gnss':
+      return 'GPS';
+    case 'uwb':
+      return 'UWB';
+    case 'ble':
+    case 'ble_gnss':
+    case 'ble_gps':
+      return 'BLE';
+    case 'wear_os':
+      return 'Wear OS';
+    case 'apple_watch':
+      return 'Apple Watch';
+    case 'phone':
+      return 'Phone GPS';
+    case 'mqtt':
+    case 'mqtt_tracker':
+      return 'MQTT Tracker';
+    case 'simulator':
+      return 'Simulator';
+    default:
+      if (norm) {
+        if (norm.length <= 4) return norm.toUpperCase();
+        return norm
+          .replace(/[_-]+/g, ' ')
+          .replace(/\b\w/g, (c) => c.toUpperCase());
+      }
+      if (hasLocalCoords) return 'UWB / Local 3D';
+      switch (sourceType) {
+        case 'ble_gnss':
+        case 'ble_gps':
+          return 'BLE';
+        case 'wear_os':
+          return 'Wear OS GPS';
+        case 'apple_watch':
+          return 'Apple Watch GPS';
+        case 'phone':
+          return 'GPS';
+        case 'mqtt_tracker':
+          return 'MQTT Tracker';
+        case 'simulator':
+          return 'Simulator';
+        default:
+          return 'Unknown';
+      }
+  }
+}
+
+export function formatPointSourceShortTag(
+  source?: string | null,
+  sourceType?: DeviceSourceType,
+  hasLocalCoords = false,
+): string {
+  const norm = (source ?? '').trim().toLowerCase();
+  if (norm === 'kf' || norm === 'kalman' || norm === 'kalman_filter' || norm === 'kalman_filtered') {
+    return 'KF';
+  }
+  if (norm === 'gps' || norm === 'gnss' || norm === 'phone') return 'GPS';
+  if (norm === 'uwb') return 'UWB';
+  if (norm === 'ble' || norm === 'ble_gnss' || norm === 'ble_gps') return 'BLE';
+  if (norm === 'wear_os' || norm === 'apple_watch') return 'WATCH';
+  if (norm === 'simulator') return 'SIM';
+  if (norm === 'mqtt' || norm === 'mqtt_tracker') return 'MQTT';
+  if (norm) return norm.slice(0, 6).toUpperCase();
+  if (hasLocalCoords) return 'XYZ';
+  if (sourceType === 'ble_gnss' || sourceType === 'ble_gps') return 'BLE';
+  if (sourceType === 'phone') return 'GPS';
+  if (sourceType === 'wear_os' || sourceType === 'apple_watch') return 'WATCH';
+  if (sourceType === 'simulator') return 'SIM';
+  if (sourceType === 'mqtt_tracker') return 'MQTT';
+  return 'SRC';
+}
+
+export function getPointSourceBadgeKind(
+  source?: string | null,
+  sourceType?: DeviceSourceType,
+  hasLocalCoords = false,
+): PointSourceBadgeKind {
+  const norm = (source ?? '').trim().toLowerCase();
+  if (norm === 'kf' || norm === 'kalman' || norm === 'kalman_filter' || norm === 'kalman_filtered') {
+    return 'kf';
+  }
+  if (norm === 'uwb' || (!norm && hasLocalCoords)) return 'uwb';
+  if (norm === 'gps' || norm === 'gnss' || norm === 'phone') return 'gps';
+  if (norm === 'ble' || norm === 'ble_gnss' || norm === 'ble_gps') return 'ble';
+  if (!norm) {
+    if (sourceType === 'ble_gnss' || sourceType === 'ble_gps') return 'ble';
+    if (sourceType === 'phone' || sourceType === 'wear_os' || sourceType === 'apple_watch') {
+      return 'gps';
+    }
+  }
+  return 'other';
+}
+
 export const ANONYMOUS_TRACKER_USER_PREFIX = 'tracker:';
 
 export function toAnonymousTrackerUserId(trackerId: string): string {
@@ -1260,8 +1420,15 @@ export interface SpeedWindowRow {
   speedMetersPerSec: number;
   headingDegrees: number | null;
   compassCardinal: string;
-  latitude: number;
-  longitude: number;
+  latitude: number | null;
+  longitude: number | null;
+  x?: number;
+  y?: number;
+  z?: number;
+  source?: string;
+  sourceLabel: string;
+  sourceShortTag: string;
+  sourceBadge: PointSourceBadgeKind;
 }
 
 export interface SpeedWindowSummary {
@@ -1380,7 +1547,10 @@ export function computeSpeedWindow(
     if (t < windowStartMs && i !== endIdx) continue;
 
     const sample = samples[i];
-    const [lon, lat] = sample.location.coordinates;
+    const hasGeo = Boolean(sample.location?.coordinates);
+    const lon = hasGeo ? sample.location!.coordinates[0] : null;
+    const lat = hasGeo ? sample.location!.coordinates[1] : null;
+    const hasLocal = hasSampleLocalCoords(sample);
     const prev = i > 0 ? samples[i - 1] : null;
     const prevTime = i > 0 ? times[i - 1] : null;
 
@@ -1391,18 +1561,30 @@ export function computeSpeedWindow(
         : null;
 
     if (prev && prevTime !== null) {
-      const [pLon, pLat] = prev.location.coordinates;
       const dtSec = (t - prevTime) / 1000;
-      if (speed === undefined || !Number.isFinite(speed)) {
-        if (dtSec > 0.01) {
-          const dist = haversineDistanceMeters(pLat, pLon, lat, lon);
-          speed = dist / dtSec;
-        } else {
-          speed = 0;
+      if (hasGeo && prev.location?.coordinates) {
+        const [pLon, pLat] = prev.location.coordinates;
+        if (speed === undefined || !Number.isFinite(speed)) {
+          if (dtSec > 0.01) {
+            const dist = haversineDistanceMeters(pLat, pLon, lat!, lon!);
+            speed = dist / dtSec;
+          } else {
+            speed = 0;
+          }
         }
-      }
-      if (heading === null) {
-        heading = computeCompassBearingDegrees(pLat, pLon, lat, lon);
+        if (heading === null) {
+          heading = computeCompassBearingDegrees(pLat, pLon, lat!, lon!);
+        }
+      } else if (hasLocal && hasSampleLocalCoords(prev)) {
+        const dx = sample.x! - prev.x!;
+        const dy = sample.y! - prev.y!;
+        const dz = sample.z! - prev.z!;
+        if (speed === undefined || !Number.isFinite(speed)) {
+          speed = dtSec > 0.01 ? Math.hypot(dx, dy, dz) / dtSec : 0;
+        }
+        if (heading === null && (Math.abs(dx) > 1e-6 || Math.abs(dy) > 1e-6)) {
+          heading = ((Math.atan2(dx, dy) * 180) / Math.PI + 360) % 360;
+        }
       }
     }
 
@@ -1417,6 +1599,13 @@ export function computeSpeedWindow(
       compassCardinal: degreesToCompassCardinal(heading),
       latitude: lat,
       longitude: lon,
+      x: sample.x,
+      y: sample.y,
+      z: sample.z,
+      source: sample.source,
+      sourceLabel: formatPointSourceLabel(sample.source, sample.sourceType, hasLocal),
+      sourceShortTag: formatPointSourceShortTag(sample.source, sample.sourceType, hasLocal),
+      sourceBadge: getPointSourceBadgeKind(sample.source, sample.sourceType, hasLocal),
     });
   }
 
@@ -1466,6 +1655,7 @@ export function buildTrackHeatmapCells(
 
   for (const track of cappedTracks) {
     for (const sample of track.samples) {
+      if (!sample.location?.coordinates) continue;
       const [lon, lat] = sample.location.coordinates;
       const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
       const lonStep = cellSizeMeters / (metersPerDegLat * cosLat);

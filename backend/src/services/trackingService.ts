@@ -59,11 +59,31 @@ export interface IngestResult {
   alerts: GeofenceAlertEvent[];
 }
 
+function resolveIngestSource(payload: TelemetryIngestPayload): string | undefined {
+  if (typeof payload.source === 'string' && payload.source.trim()) {
+    return payload.source.trim();
+  }
+  if (
+    payload.metadata?.kalmanFiltered === true ||
+    payload.metadata?.kalmanInterpolated === true
+  ) {
+    return 'kf';
+  }
+  if (payload.sourceType === 'ble_gnss' || payload.sourceType === 'ble_gps') {
+    return 'ble';
+  }
+  if (payload.sourceType === 'phone' || payload.sourceType === 'wear_os' || payload.sourceType === 'apple_watch') {
+    return 'gps';
+  }
+  return undefined;
+}
+
 function toSnapshot(doc: DeviceDocument): TrackedDeviceSnapshot {
   return {
     deviceId: doc._id,
     deviceName: doc.deviceName,
     sourceType: doc.sourceType,
+    source: doc.source,
     protocol: doc.protocol,
     sessionId: doc.sessionId,
     userId: doc.userId,
@@ -72,6 +92,9 @@ function toSnapshot(doc: DeviceDocument): TrackedDeviceSnapshot {
     entityKind: doc.entityKind,
     location: doc.lastLocation,
     altitudeMeters: doc.altitudeMeters,
+    x: doc.x,
+    y: doc.y,
+    z: doc.z,
     accuracyMeters: doc.accuracyMeters,
     speedMetersPerSec: doc.speedMetersPerSec,
     headingDegrees: doc.headingDegrees,
@@ -93,14 +116,22 @@ function toPositionSample(doc: PositionDocument, id: string): PositionHistorySam
     deviceName: doc.deviceName,
     entityId: doc.entityId,
     sourceType: doc.sourceType,
+    source: doc.source,
     protocol: doc.protocol,
     location: doc.location,
     altitudeMeters: doc.altitudeMeters,
+    x: doc.x,
+    y: doc.y,
+    z: doc.z,
     accuracyMeters: doc.accuracyMeters,
     speedMetersPerSec: doc.speedMetersPerSec,
     headingDegrees: doc.headingDegrees,
     satellites: doc.satellites,
     hdop: doc.hdop,
+    fixQuality: doc.fixQuality,
+    rssi: doc.rssi,
+    receiverId: doc.receiverId,
+    seenBy: doc.seenBy,
     recordedAt: doc.recordedAt.toISOString(),
   };
 }
@@ -514,9 +545,13 @@ export class TrackingService {
         deviceName: payload.deviceName ?? session.deviceMetadata.deviceName,
         entityId: payload.entityId?.trim() || user.id,
         sourceType: payload.sourceType,
+        source: resolveIngestSource(payload),
         protocol: payload.protocol,
         location: toGeoJsonPoint(payload.latitude, payload.longitude),
         altitudeMeters: payload.altitudeMeters,
+        x: payload.x,
+        y: payload.y,
+        z: payload.z,
         accuracyMeters: payload.accuracyMeters,
         speedMetersPerSec: payload.speedMetersPerSec,
         headingDegrees: payload.headingDegrees,
@@ -1685,9 +1720,13 @@ export class TrackingService {
         deviceName: payload.deviceName ?? session.deviceMetadata.deviceName,
         entityId: payload.entityId?.trim() || user.id,
         sourceType: payload.sourceType,
+        source: resolveIngestSource(payload),
         protocol: payload.protocol,
         location,
         altitudeMeters: payload.altitudeMeters,
+        x: payload.x,
+        y: payload.y,
+        z: payload.z,
         accuracyMeters: payload.accuracyMeters,
         speedMetersPerSec: payload.speedMetersPerSec,
         headingDegrees: payload.headingDegrees,
@@ -1705,6 +1744,7 @@ export class TrackingService {
       _id: lastPayload.deviceId,
       deviceName: lastDoc.deviceName ?? lastPayload.deviceId,
       sourceType: lastPayload.sourceType,
+      source: lastDoc.source,
       protocol: lastPayload.protocol,
       sessionId,
       userId: user.id,
@@ -1713,6 +1753,9 @@ export class TrackingService {
       entityKind: lastPayload.entityKind ?? 'person',
       lastLocation: lastDoc.location,
       altitudeMeters: lastPayload.altitudeMeters,
+      x: lastPayload.x,
+      y: lastPayload.y,
+      z: lastPayload.z,
       accuracyMeters: lastPayload.accuracyMeters,
       speedMetersPerSec: lastPayload.speedMetersPerSec,
       headingDegrees: lastPayload.headingDegrees,
@@ -1734,12 +1777,14 @@ export class TrackingService {
       insertedIds[insertedIds.length - 1] ??
       `${lastDoc.deviceId}-${lastDoc.recordedAt.getTime()}`;
 
-    const alerts = await this.evaluateGeofences(
-      lastDoc.location,
-      lastPayload.deviceId,
-      lastDoc.entityId,
-      now,
-    );
+    const alerts = lastDoc.location
+      ? await this.evaluateGeofences(
+          lastDoc.location,
+          lastPayload.deviceId,
+          lastDoc.entityId,
+          now,
+        )
+      : [];
 
     return {
       inserted: docs.length,
@@ -1763,9 +1808,13 @@ export class TrackingService {
       deviceName: item.deviceName?.trim() || item.deviceId,
       entityId: item.entityId?.trim() || item.deviceId,
       sourceType: item.sourceType,
+      source: resolveIngestSource(item),
       protocol: item.protocol,
       location: toGeoJsonPoint(item.latitude, item.longitude),
       altitudeMeters: item.altitudeMeters,
+      x: item.x,
+      y: item.y,
+      z: item.z,
       accuracyMeters: item.accuracyMeters,
       speedMetersPerSec: item.speedMetersPerSec,
       headingDegrees: item.headingDegrees,
@@ -1781,6 +1830,7 @@ export class TrackingService {
       _id: latestItem.deviceId,
       deviceName: latestPos.deviceName ?? latestItem.deviceId,
       sourceType: latestItem.sourceType,
+      source: latestPos.source,
       protocol: latestItem.protocol,
       sessionId: latestItem.sessionId,
       userId: latestItem.userId,
@@ -1789,6 +1839,9 @@ export class TrackingService {
       entityKind: latestItem.entityKind ?? 'person',
       lastLocation: latestPos.location,
       altitudeMeters: latestItem.altitudeMeters,
+      x: latestItem.x,
+      y: latestItem.y,
+      z: latestItem.z,
       accuracyMeters: latestItem.accuracyMeters,
       speedMetersPerSec: latestItem.speedMetersPerSec,
       headingDegrees: latestItem.headingDegrees,
@@ -1811,12 +1864,14 @@ export class TrackingService {
       insertedIds[insertedIds.length - 1] ??
       `${latestPos.deviceId}-${latestPos.recordedAt.getTime()}`;
 
-    const alerts = await this.evaluateGeofences(
-      latestPos.location,
-      latestItem.deviceId,
-      latestPos.entityId,
-      updatedAt,
-    );
+    const alerts = latestPos.location
+      ? await this.evaluateGeofences(
+          latestPos.location,
+          latestItem.deviceId,
+          latestPos.entityId,
+          updatedAt,
+        )
+      : [];
 
     return {
       snapshot: toSnapshot(deviceDoc),

@@ -30,12 +30,15 @@ type PositionDoc struct {
 	EntityID          string             `bson:"entityId"`
 	SourceType        string             `bson:"sourceType"`
 	Protocol          string             `bson:"protocol,omitempty"`
-	Location          GeoJSONPoint       `bson:"location"`
-	AltitudeMeters    float64            `bson:"altitudeMeters,omitempty"`
-	AccuracyMeters    float64            `bson:"accuracyMeters,omitempty"`
-	SpeedMetersPerSec float64            `bson:"speedMetersPerSec,omitempty"`
-	Satellites        int                `bson:"satellites,omitempty"`
-	FixQuality        int                `bson:"fixQuality,omitempty"`
+	Location          *GeoJSONPoint      `bson:"location,omitempty"`
+	AltitudeMeters    *float64           `bson:"altitudeMeters,omitempty"`
+	X                 *float64           `bson:"x,omitempty"`
+	Y                 *float64           `bson:"y,omitempty"`
+	Z                 *float64           `bson:"z,omitempty"`
+	AccuracyMeters    *float64           `bson:"accuracyMeters,omitempty"`
+	SpeedMetersPerSec *float64           `bson:"speedMetersPerSec,omitempty"`
+	Satellites        *int               `bson:"satellites,omitempty"`
+	FixQuality        *int               `bson:"fixQuality,omitempty"`
 	RSSI              *int               `bson:"rssi,omitempty"`
 	ReceiverID        string             `bson:"receiverId,omitempty"`
 	Source            string             `bson:"source,omitempty"`
@@ -49,17 +52,21 @@ type DeviceDoc struct {
 	ID                string         `bson:"_id"`
 	DeviceName        string         `bson:"deviceName"`
 	SourceType        string         `bson:"sourceType"`
+	Source            string         `bson:"source,omitempty"`
 	Protocol          string         `bson:"protocol,omitempty"`
 	SessionID         string         `bson:"sessionId,omitempty"`
 	UserID            string         `bson:"userId,omitempty"`
 	UserDisplayName   string         `bson:"userDisplayName,omitempty"`
 	EntityID          string         `bson:"entityId"`
 	EntityKind        string         `bson:"entityKind"`
-	LastLocation      GeoJSONPoint   `bson:"lastLocation"`
-	AltitudeMeters    float64        `bson:"altitudeMeters,omitempty"`
-	AccuracyMeters    float64        `bson:"accuracyMeters,omitempty"`
-	SpeedMetersPerSec float64        `bson:"speedMetersPerSec,omitempty"`
-	Satellites        int            `bson:"satellites,omitempty"`
+	LastLocation      *GeoJSONPoint  `bson:"lastLocation,omitempty"`
+	AltitudeMeters    *float64       `bson:"altitudeMeters,omitempty"`
+	X                 *float64       `bson:"x,omitempty"`
+	Y                 *float64       `bson:"y,omitempty"`
+	Z                 *float64       `bson:"z,omitempty"`
+	AccuracyMeters    *float64       `bson:"accuracyMeters,omitempty"`
+	SpeedMetersPerSec *float64       `bson:"speedMetersPerSec,omitempty"`
+	Satellites        *int           `bson:"satellites,omitempty"`
 	Metadata          map[string]any `bson:"metadata,omitempty"`
 	RecordedAt        time.Time      `bson:"recordedAt"`
 	UpdatedAt         time.Time      `bson:"updatedAt"`

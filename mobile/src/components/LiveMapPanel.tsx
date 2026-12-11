@@ -32,11 +32,11 @@ export function LiveMapPanel({
   onRefresh,
   onQueryNearby,
 }: LiveMapPanelProps) {
-  const firstDevice = devices[0];
-  const initialRegion = firstDevice
+  const firstGeoDevice = devices.find((d) => Boolean(d.location?.coordinates));
+  const initialRegion = firstGeoDevice?.location
     ? {
-        latitude: firstDevice.location.coordinates[1],
-        longitude: firstDevice.location.coordinates[0],
+        latitude: firstGeoDevice.location.coordinates[1],
+        longitude: firstGeoDevice.location.coordinates[0],
         latitudeDelta: 0.02,
         longitudeDelta: 0.02,
       }
@@ -47,12 +47,13 @@ export function LiveMapPanel({
       <View style={styles.mapWrapper}>
         <MapView style={styles.map} initialRegion={initialRegion}>
           {devices.map((device) => {
+            if (!device.location?.coordinates) return null;
             const [lon, lat] = device.location.coordinates;
             return (
               <Marker
                 key={device.deviceId}
                 coordinate={{ latitude: lat, longitude: lon }}
-                title={`${device.deviceName} (${device.sourceType})`}
+                title={`${device.deviceName} (${device.source ?? device.sourceType})`}
                 description={`Entity: ${device.entityId} • Acc: ${device.accuracyMeters ?? '?'}m`}
                 pinColor={device.sourceType === 'wear_os' ? '#38bdf8' : '#34d399'}
               />
@@ -115,15 +116,19 @@ export function LiveMapPanel({
           </Text>
         ) : (
           devices.map((device) => {
-            const [lon, lat] = device.location.coordinates;
+            const coordsText = device.location?.coordinates
+              ? `${device.location.coordinates[1].toFixed(6)}, ${device.location.coordinates[0].toFixed(6)}`
+              : typeof device.x === 'number' && typeof device.y === 'number' && typeof device.z === 'number'
+                ? `X:${device.x.toFixed(2)} Y:${device.y.toFixed(2)} Z:${device.z.toFixed(2)}m`
+                : 'No coordinates';
             return (
               <View key={device.deviceId} style={styles.card}>
                 <View style={styles.cardRow}>
                   <Text style={styles.cardTitle}>{device.deviceName}</Text>
-                  <Text style={styles.badge}>{device.sourceType}</Text>
+                  <Text style={styles.badge}>{device.source ?? device.sourceType}</Text>
                 </View>
                 <Text style={styles.cardMeta}>
-                  {lat.toFixed(6)}, {lon.toFixed(6)} • {device.entityKind} (
+                  {coordsText} • {device.entityKind} (
                   {device.entityId})
                 </Text>
                 <Text style={styles.cardMeta}>

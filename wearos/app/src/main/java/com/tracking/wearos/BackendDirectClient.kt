@@ -75,6 +75,7 @@ class BackendDirectClient(private val context: Context) {
                 .put("deviceId", deviceId)
                 .put("deviceName", deviceName)
                 .put("sourceType", "wear_os")
+                .put("source", if (pt.kalmanFiltered || pt.kalmanInterpolated) "kf" else "gps")
                 .put("protocol", "direct_api")
                 .put("sessionId", pt.sessionId)
                 .put("entityId", cfg.userId ?: deviceId)

@@ -140,9 +140,17 @@ export async function appendLocalSamples(
     deviceName: p.deviceName,
     entityId: p.entityId ?? p.deviceId,
     sourceType: p.sourceType,
+    source:
+      p.source ??
+      (p.metadata?.kalmanFiltered === true || p.metadata?.kalmanInterpolated === true
+        ? 'kf'
+        : undefined),
     protocol: p.protocol,
     location: toGeoJsonPoint(p.latitude, p.longitude),
     altitudeMeters: p.altitudeMeters,
+    x: p.x,
+    y: p.y,
+    z: p.z,
     accuracyMeters: p.accuracyMeters,
     speedMetersPerSec: p.speedMetersPerSec,
     headingDegrees: p.headingDegrees,

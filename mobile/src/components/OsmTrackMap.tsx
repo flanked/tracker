@@ -100,6 +100,7 @@ export function OsmTrackMap({
     const allCoords: Array<[number, number]> = [];
     for (const track of mappedTracks) {
       for (const s of track.samples) {
+        if (!s.location?.coordinates) continue;
         allCoords.push([s.location.coordinates[1], s.location.coordinates[0]]);
       }
     }
@@ -258,7 +259,8 @@ export function OsmTrackMap({
           const color =
             trackColorMap[track.userId] ?? TRACK_COLORS[tIdx % TRACK_COLORS.length];
           const isSelected = selectedParticipantId === track.userId;
-          const sampled = downsampleSamples(track.samples, 140);
+          const geoSamples = track.samples.filter((s) => Boolean(s.location?.coordinates));
+          const sampled = downsampleSamples(geoSamples, 140);
           const thickness = isSelected ? 4 : 3;
 
           return (
@@ -266,12 +268,12 @@ export function OsmTrackMap({
               {sampled.slice(1).map((sample, i) => {
                 const prev = sampled[i];
                 const p1 = project(
-                  prev.location.coordinates[1],
-                  prev.location.coordinates[0],
+                  prev.location!.coordinates[1],
+                  prev.location!.coordinates[0],
                 );
                 const p2 = project(
-                  sample.location.coordinates[1],
-                  sample.location.coordinates[0],
+                  sample.location!.coordinates[1],
+                  sample.location!.coordinates[0],
                 );
                 const dx = p2.x - p1.x;
                 const dy = p2.y - p1.y;
@@ -306,16 +308,17 @@ export function OsmTrackMap({
       {/* Live Positions Layer: up to 20 moving player markers at cursorMs (or latest in Live mode) */}
       {layerMode === 'positions' &&
         mappedTracks.map((track, tIdx) => {
-          if (track.samples.length === 0) return null;
+          const geoSamples = track.samples.filter((s) => Boolean(s.location?.coordinates));
+          if (geoSamples.length === 0) return null;
           const color =
             trackColorMap[track.userId] ??
             TRACK_COLORS[tIdx % TRACK_COLORS.length];
           const isSelected = selectedParticipantId === track.userId;
           const sample =
             isLiveMode || cursorMs === null
-              ? track.samples[track.samples.length - 1]
-              : findSampleAtTimestamp(track.samples, cursorMs);
-          if (!sample) return null;
+              ? geoSamples[geoSamples.length - 1]
+              : findSampleAtTimestamp(geoSamples, cursorMs);
+          if (!sample?.location?.coordinates) return null;
           const pt = project(
             sample.location.coordinates[1],
             sample.location.coordinates[0],
@@ -360,30 +363,31 @@ export function OsmTrackMap({
       {/* Start, Live & Timeline Scrubber Markers (for Track & Heat Graph layers) */}
       {layerMode !== 'positions' &&
         mappedTracks.map((track, tIdx) => {
-        if (track.samples.length === 0) return null;
+        const geoSamples = track.samples.filter((s) => Boolean(s.location?.coordinates));
+        if (geoSamples.length === 0) return null;
         const color =
           trackColorMap[track.userId] ?? TRACK_COLORS[tIdx % TRACK_COLORS.length];
         const isSelected = selectedParticipantId === track.userId;
-        const startSample = track.samples[0];
+        const startSample = geoSamples[0];
         const timelineSample =
           cursorMs !== null
-            ? findSampleAtTimestamp(track.samples, cursorMs)
-            : track.samples[track.samples.length - 1];
+            ? findSampleAtTimestamp(geoSamples, cursorMs)
+            : geoSamples[geoSamples.length - 1];
         const liveSample = isActiveSession
-          ? track.samples[track.samples.length - 1]
+          ? geoSamples[geoSamples.length - 1]
           : null;
 
         const startPt = project(
-          startSample.location.coordinates[1],
-          startSample.location.coordinates[0],
+          startSample.location!.coordinates[1],
+          startSample.location!.coordinates[0],
         );
-        const timelinePt = timelineSample
+        const timelinePt = timelineSample?.location?.coordinates
           ? project(
               timelineSample.location.coordinates[1],
               timelineSample.location.coordinates[0],
             )
           : null;
-        const livePt = liveSample
+        const livePt = liveSample?.location?.coordinates
           ? project(
               liveSample.location.coordinates[1],
               liveSample.location.coordinates[0],

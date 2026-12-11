@@ -1,6 +1,9 @@
 import {
   computeSpeedWindow,
+  formatPointSourceLabel,
   formatSourceLabel,
+  getPointSourceBadgeKind,
+  hasSampleLocalCoords,
   SPEED_WINDOW_OPTIONS,
   type SessionParticipantTrack,
 } from '@tracking/shared';
@@ -137,15 +140,52 @@ export function SpeedTelemetryCard({
           : ''}
       </div>
 
-      {activeSample && (
-        <div className="coord-readout">
-          Position: {activeSample.location.coordinates[1].toFixed(5)},{' '}
-          {activeSample.location.coordinates[0].toFixed(5)}
-          {typeof activeSample.altitudeMeters === 'number'
-            ? ` • Alt ${activeSample.altitudeMeters.toFixed(0)} m`
-            : ''}
-        </div>
-      )}
+      {activeSample && (() => {
+        const hasLocal = hasSampleLocalCoords(activeSample);
+        const pointSourceLabel = formatPointSourceLabel(
+          activeSample.source,
+          activeSample.sourceType,
+          hasLocal,
+        );
+        const pointSourceBadge = getPointSourceBadgeKind(
+          activeSample.source,
+          activeSample.sourceType,
+          hasLocal,
+        );
+        return (
+          <div className="coord-readout">
+            <div className="coord-meta-row">
+              <span className={`point-source-badge source-${pointSourceBadge}`}>
+                Source: {pointSourceLabel}
+              </span>
+              {typeof activeSample.accuracyMeters === 'number' && (
+                <span className="muted">±{activeSample.accuracyMeters.toFixed(1)} m</span>
+              )}
+              {typeof activeSample.satellites === 'number' && activeSample.satellites > 0 && (
+                <span className="muted">{activeSample.satellites} sats</span>
+              )}
+              {activeSample.receiverId && (
+                <span className="muted">RX {activeSample.receiverId}</span>
+              )}
+            </div>
+            {activeSample.location?.coordinates && (
+              <div>
+                Position: {activeSample.location.coordinates[1].toFixed(5)},{' '}
+                {activeSample.location.coordinates[0].toFixed(5)}
+                {typeof activeSample.altitudeMeters === 'number'
+                  ? ` • Alt ${activeSample.altitudeMeters.toFixed(1)} m`
+                  : ''}
+              </div>
+            )}
+            {hasLocal && (
+              <div>
+                Local XYZ: X {activeSample.x!.toFixed(2)} m, Y {activeSample.y!.toFixed(2)} m, Z{' '}
+                {activeSample.z!.toFixed(2)} m
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       <div className="telemetry-hero">
         <div className="compass-widget" title="Movement compass direction">
@@ -243,6 +283,7 @@ export function SpeedTelemetryCard({
             <thead>
               <tr>
                 <th>Time</th>
+                <th>Src</th>
                 <th>Speed</th>
                 <th>Graph ({windowSeconds}s)</th>
                 <th>Dir</th>
@@ -260,6 +301,14 @@ export function SpeedTelemetryCard({
                       {row.offsetSeconds === 0
                         ? '0.0s'
                         : `${row.offsetSeconds.toFixed(1)}s`}
+                    </td>
+                    <td>
+                      <span
+                        className={`point-source-badge compact source-${row.sourceBadge}`}
+                        title={`Point source: ${row.sourceLabel}`}
+                      >
+                        {row.sourceShortTag}
+                      </span>
                     </td>
                     <td className="num">{row.speedMetersPerSec.toFixed(1)}</td>
                     <td className="bar-cell">

@@ -166,9 +166,12 @@ func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
 
 		for _, sess := range matched {
 			sessIDHex := sess.ID.Hex()
-			loc := GeoJSONPoint{
-				Type:        "Point",
-				Coordinates: [2]float64{pt.Longitude, pt.Latitude},
+			var loc *GeoJSONPoint
+			if pt.HasGeo {
+				loc = &GeoJSONPoint{
+					Type:        "Point",
+					Coordinates: [2]float64{pt.Longitude, pt.Latitude},
+				}
 			}
 			devID := "mqtt-user-" + effectiveUID
 			srcType := mapSourceToSourceType(pt.Source, "phone")
@@ -183,6 +186,9 @@ func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
 				Protocol:          "mqtt_ws",
 				Location:          loc,
 				AltitudeMeters:    pt.AltitudeMeters,
+				X:                 pt.X,
+				Y:                 pt.Y,
+				Z:                 pt.Z,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
 				Satellites:        pt.Satellites,
@@ -199,6 +205,7 @@ func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
 				ID:                devID,
 				DeviceName:        "Mobile MQTT",
 				SourceType:        srcType,
+				Source:            pt.Source,
 				Protocol:          "mqtt_ws",
 				SessionID:         sessIDHex,
 				UserID:            effectiveUID,
@@ -207,6 +214,9 @@ func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
 				EntityKind:        "person",
 				LastLocation:      loc,
 				AltitudeMeters:    pt.AltitudeMeters,
+				X:                 pt.X,
+				Y:                 pt.Y,
+				Z:                 pt.Z,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
 				Satellites:        pt.Satellites,
@@ -274,9 +284,12 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				r.ensureTrackerClaimRegistered(ctx, sess.ID, sessIDHex, trackerID, deviceID, now)
 			}
 
-			loc := GeoJSONPoint{
-				Type:        "Point",
-				Coordinates: [2]float64{pt.Longitude, pt.Latitude},
+			var loc *GeoJSONPoint
+			if pt.HasGeo {
+				loc = &GeoJSONPoint{
+					Type:        "Point",
+					Coordinates: [2]float64{pt.Longitude, pt.Latitude},
+				}
 			}
 			meta := map[string]any{
 				"trackerId":        trackerID,
@@ -306,6 +319,9 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				Protocol:          "mqtt_tcp",
 				Location:          loc,
 				AltitudeMeters:    pt.AltitudeMeters,
+				X:                 pt.X,
+				Y:                 pt.Y,
+				Z:                 pt.Z,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
 				Satellites:        pt.Satellites,
@@ -322,6 +338,7 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				ID:                deviceID + ":" + sessIDHex + ":" + trackerID,
 				DeviceName:        trackerID,
 				SourceType:        "mqtt_tracker",
+				Source:            pt.Source,
 				Protocol:          "mqtt_tcp",
 				SessionID:         sessIDHex,
 				UserID:            attributedUserID,
@@ -330,6 +347,9 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				EntityKind:        "person",
 				LastLocation:      loc,
 				AltitudeMeters:    pt.AltitudeMeters,
+				X:                 pt.X,
+				Y:                 pt.Y,
+				Z:                 pt.Z,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
 				Satellites:        pt.Satellites,
@@ -560,8 +580,10 @@ func mapSourceToSourceType(source, fallback string) string {
 		return "wear_os"
 	case "apple_watch":
 		return "apple_watch"
-	case "gps", "phone":
+	case "gps", "phone", "kf", "kalman":
 		return "phone"
+	case "uwb":
+		return fallback
 	default:
 		return fallback
 	}

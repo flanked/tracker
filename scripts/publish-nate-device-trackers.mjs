@@ -328,6 +328,23 @@ async function main() {
     );
   }
 
+  // Also publish 3 minimal partial local 3D (x, y, z) UWB points for UWB-TAG-01 into BMO Field Soccer
+  const soccerStartMs = new Date(soccerDetail.json.session.startedAt).getTime();
+  const uwbTrackerId = 'UWB-TAG-01';
+  for (let i = 0; i < 3; i += 1) {
+    const uwbPayload = JSON.stringify({
+      d: uwbTrackerId,
+      t: soccerStartMs + 240_000 + i * 1000,
+      x: 12.5 + i * 2.1,
+      y: 8.2 + i * 1.4,
+      z: 1.3 + i * 0.05,
+      sr: 'uwb',
+    });
+    await mqttClient.publish(profile.trackingTopic, uwbPayload, 1);
+    totalPublished += 1;
+  }
+  console.log(`   Published 3 minimal local 3D (x, y, z) UWB payloads for ${uwbTrackerId} into BMO Field Soccer Match.`);
+
   mqttClient.close();
 
   await new Promise((r) => setTimeout(r, 400));
@@ -348,7 +365,26 @@ async function main() {
     console.log(`   PASS [${target.name}]: ${foundTrackers.join(', ')}`);
   }
 
-  console.log(`\nALL CHECKS PASSED! Total ${totalPublished} JSON track_point entries (full + compact keys) routed via Mosquitto + Go mqtt-router into both sample sessions.`);
+  const soccerAfter = await api(`/api/v1/sessions/${SAMPLE_SOCCER_SESSION_ID}`, { token: hostToken });
+  const uwbTrack = soccerAfter.json.tracks.find((t) => t.trackerId === uwbTrackerId);
+  assert(
+    uwbTrack && uwbTrack.samples.length >= 3,
+    `Expected ${uwbTrackerId} local 3D UWB track with >= 3 samples in BMO Field Soccer`,
+  );
+  const firstUwb = uwbTrack.samples[0];
+  assert(
+    firstUwb.source === 'uwb' &&
+      typeof firstUwb.x === 'number' &&
+      typeof firstUwb.y === 'number' &&
+      typeof firstUwb.z === 'number' &&
+      !firstUwb.location,
+    `Expected UWB sample to store source="uwb" and x/y/z without GeoJSON location: ${JSON.stringify(firstUwb)}`,
+  );
+  console.log(
+    `   PASS [UWB Local 3D]: ${uwbTrackerId}(${uwbTrack.samples.length} pts, source=${firstUwb.source}, x=${firstUwb.x}, y=${firstUwb.y}, z=${firstUwb.z})`,
+  );
+
+  console.log(`\nALL CHECKS PASSED! Total ${totalPublished} JSON track_point entries (full, compact, and local 3D UWB x/y/z) routed via Mosquitto + Go mqtt-router into both sample sessions.`);
 }
 
 main().catch((err) => {
