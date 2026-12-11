@@ -153,33 +153,53 @@ export function encodeMqttDisconnect(protocolVersion = 5) {
 }
 
 /**
- * Encodes the 4-byte integer binary multitracker payload matching
- * shared/src/mqttBinary.ts and mqtt-router/codec.go.
- *   version = 0x01 (usertracking/<userId>) or 0x02 (devicetracking/<deviceId>)
+ * Encodes a UTF-8 JSON `track_point` payload matching `mqtt.md` & `multitracking/mqtt.md`.
+ * Supports full keys (default) or shortened keys (`compact: true`) for smaller payloads.
  */
-export function encodeBinaryTrackingPayload(
-  version,
-  { id, timestampMs, longitude, latitude, altitudeMeters = 0, accuracyMeters = 5, speedMetersPerSec = 0 },
-) {
-  const idBuf = Buffer.from(String(id).trim(), 'utf8');
-  const buf = Buffer.allocUnsafe(2 + idBuf.length + 24);
-  buf[0] = version;
-  buf[1] = idBuf.length;
-  idBuf.copy(buf, 2);
-
-  const tsMs = Math.max(0, Math.round(timestampMs));
-  const tsSec = Math.floor(tsMs / 1000) >>> 0;
-  const millis = tsMs % 1000;
-  const base = 2 + idBuf.length;
-
-  buf.writeUInt32BE(tsSec, base + 0);
-  buf.writeInt32BE(Math.round(longitude * 1e7), base + 4);
-  buf.writeInt32BE(Math.round(latitude * 1e7), base + 8);
-  buf.writeInt32BE(Math.round(altitudeMeters * 100), base + 12);
-  buf.writeUInt32BE(Math.max(0, Math.round(accuracyMeters * 100)) >>> 0, base + 16);
-  buf.writeUInt16BE(Math.min(65535, Math.max(0, Math.round(speedMetersPerSec * 100))), base + 20);
-  buf.writeUInt16BE(millis, base + 22);
-  return buf;
+export function encodeTrackPointJson(input, { compact = false } = {}) {
+  const round = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
+  if (compact) {
+    const out = {
+      tp: 'track_point',
+      t: Math.round(input.timestamp_ms),
+      la: round(input.lat, 7),
+      lo: round(input.lon, 7),
+      al: round(input.alt_m ?? 0, 2),
+      ac: round(Math.max(0, input.accuracy_m ?? 5), 2),
+    };
+    if (input.event_id) out.ev = input.event_id;
+    if (input.device_id) out.d = input.device_id;
+    if (input.user_id) out.u = input.user_id;
+    if (input.fix_quality !== undefined) out.fq = Math.round(input.fix_quality);
+    if (input.satellites !== undefined) out.sa = Math.round(input.satellites);
+    if (input.speed_mps !== undefined) out.sp = round(input.speed_mps, 2);
+    if (input.rssi !== undefined) out.rs = Math.round(input.rssi);
+    if (input.receiver_id) out.rx = input.receiver_id;
+    if (input.source) out.sr = input.source;
+    if (input.received_at_ms !== undefined) out.rt = Math.round(input.received_at_ms);
+    if (input.seen_by?.length) out.sb = input.seen_by;
+    return JSON.stringify(out);
+  }
+  const out = {
+    type: 'track_point',
+    ...(input.event_id ? { event_id: input.event_id } : {}),
+    ...(input.device_id ? { device_id: input.device_id } : {}),
+    ...(input.user_id ? { user_id: input.user_id } : {}),
+    timestamp_ms: Math.round(input.timestamp_ms),
+    lat: round(input.lat, 7),
+    lon: round(input.lon, 7),
+    alt_m: round(input.alt_m ?? 0, 2),
+    accuracy_m: round(Math.max(0, input.accuracy_m ?? 5), 2),
+    ...(input.fix_quality !== undefined ? { fix_quality: Math.round(input.fix_quality) } : {}),
+    ...(input.satellites !== undefined ? { satellites: Math.round(input.satellites) } : {}),
+    ...(input.speed_mps !== undefined ? { speed_mps: round(input.speed_mps, 2) } : {}),
+    ...(input.rssi !== undefined ? { rssi: Math.round(input.rssi) } : {}),
+    ...(input.receiver_id ? { receiver_id: input.receiver_id } : {}),
+    ...(input.source ? { source: input.source } : {}),
+    ...(input.received_at_ms !== undefined ? { received_at_ms: Math.round(input.received_at_ms) } : {}),
+    ...(input.seen_by?.length ? { seen_by: input.seen_by } : {}),
+  };
+  return JSON.stringify(out);
 }
 
 // --- Minimal RFC 6455 masked WebSocket framing over raw net/tls socket ---

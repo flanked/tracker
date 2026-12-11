@@ -3,9 +3,10 @@
  * Registers/uses the "Nate" user (`nate@test.internal`), attaches a registered
  * Device Profile to our sample sessions (`5K Waterfront Run` & `BMO Field Soccer`),
  * verifies backend -> Mosquitto device config publishing (`deviceconfig/<deviceId>`),
- * and streams 3 unique tracker IDs (`TRK-NATE-01`, `TRK-NATE-02`, `TRK-NATE-03`)
- * simultaneously to `devicetracking/<deviceId>` over `mqtts://127.0.0.1:8883`
- * (Nginx TLS -> Mosquitto 1883 -> Go mqtt-router BulkWrite -> MongoDB).
+ * and streams 3 unique tracker IDs (`DCA6321F4E01`, `DCA6321F4E02`, `DCA6321F4E03`)
+ * simultaneously to `devicetracking/<deviceProfileId>` over `mqtts://127.0.0.1:8883`
+ * using the `multitracking/mqtt.md` UTF-8 JSON `track_point` format (both full keys
+ * and shortened keys!).
  *
  * All 3 trackers emit timestamps mapped directly into the sample sessions' time
  * ranges with slightly varying GPS locations strictly within 10 meters of each other.
@@ -13,7 +14,7 @@
 
 import {
   connectUpstreamMqtt,
-  encodeBinaryTrackingPayload,
+  encodeTrackPointJson,
 } from './central-receiver-bridge.mjs';
 
 const API_BASE = (process.env.BACKEND_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
@@ -28,16 +29,16 @@ const SAMPLE_SOCCER_SESSION_ID =
 const NATE_EMAIL = process.env.NATE_EMAIL || 'nate@test.internal';
 const NATE_PASSWORD = process.env.NATE_PASSWORD || 'nate@123';
 const DEVICE_PROFILE_NAME = 'Nate Field Multitracker Gateway';
-const TRACKER_IDS = ['TRK-NATE-01', 'TRK-NATE-02', 'TRK-NATE-03'];
+const TRACKER_IDS = ['DCA6321F4E01', 'DCA6321F4E02', 'DCA6321F4E03'];
 
 // Deterministic meter offsets (East, North) strictly within 10 meters of each other:
-//   TRK-NATE-01: (0m, 0m)
-//   TRK-NATE-02: (+4.5m E, +2.5m N) -> 5.15m from #1
-//   TRK-NATE-03: (-3.0m E, +4.0m N) -> 5.00m from #1, 7.65m from #2 (all pairwise < 10m!)
+//   DCA6321F4E01: (0m, 0m)
+//   DCA6321F4E02: (+4.5m E, +2.5m N) -> 5.15m from #1
+//   DCA6321F4E03: (-3.0m E, +4.0m N) -> 5.00m from #1, 7.65m from #2 (all pairwise < 10m!)
 const TRACKER_OFFSETS_METERS = [
-  { eastM: 0.0, northM: 0.0, altDeltaM: 0.0 },
-  { eastM: 4.5, northM: 2.5, altDeltaM: 0.4 },
-  { eastM: -3.0, northM: 4.0, altDeltaM: -0.3 },
+  { eastM: 0.0, northM: 0.0, altDeltaM: 0.0, rssi: -58 },
+  { eastM: 4.5, northM: 2.5, altDeltaM: 0.4, rssi: -61 },
+  { eastM: -3.0, northM: 4.0, altDeltaM: -0.3, rssi: -64 },
 ];
 
 function assert(cond, msg) {
@@ -124,7 +125,7 @@ async function main() {
       token: nateToken,
       body: {
         name: DEVICE_PROFILE_NAME,
-        description: 'Attached 3-tracker field gateway for sample sessions',
+        description: 'Attached 3-tracker field gateway matching multitracking/mqtt.md',
       },
     });
     assert(created.status === 201, `Create profile failed: ${JSON.stringify(created.json)}`);
@@ -146,7 +147,6 @@ async function main() {
 
   console.log('3) Ensuring Nate is invited/joined & device profile is attached to both sample sessions...');
   for (const sessionId of [SAMPLE_RUN_SESSION_ID, SAMPLE_SOCCER_SESSION_ID]) {
-    // Host invites Nate (idempotent) & Nate joins so Nate can attach his device profile
     const inv = await api(`/api/v1/sessions/${sessionId}/invite`, {
       method: 'POST',
       token: hostToken,
@@ -196,14 +196,14 @@ async function main() {
     body: {
       config: {
         sampleRateHz: 1,
+        compactKeys: true,
         activeTrackers: TRACKER_IDS,
-        mode: 'multitracker_binary',
+        mode: 'track_point_json',
       },
       retain: true,
     },
   });
   assert(pushRes.ok && pushRes.json.published, `Device config push failed: ${JSON.stringify(pushRes.json)}`);
-  // Drain any prior retained config message (e.g. session_attached) until we receive device_config
   let receivedConfigMsg = null;
   let parsedConfig = null;
   for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -219,12 +219,11 @@ async function main() {
     receivedConfigMsg &&
       receivedConfigMsg.topic === profile.configTopic &&
       parsedConfig.deviceId === profile.id &&
-      parsedConfig.config?.mode === 'multitracker_binary',
+      parsedConfig.config?.mode === 'track_point_json',
     `Did not receive expected device_config message on ${profile.configTopic}`,
   );
   console.log(`   PASS: Device received config push on ${receivedConfigMsg.topic}`);
 
-  // Fetch both sample sessions to read their exact time ranges & baseline coordinates
   const [runDetail, soccerDetail] = await Promise.all([
     api(`/api/v1/sessions/${SAMPLE_RUN_SESSION_ID}`, { token: hostToken }),
     api(`/api/v1/sessions/${SAMPLE_SOCCER_SESSION_ID}`, { token: hostToken }),
@@ -233,6 +232,7 @@ async function main() {
   const targets = [
     {
       name: '5K Waterfront Run',
+      eventLabel: 'evt-waterfront-5k-2026',
       session: runDetail.json.session,
       waypoints: [
         { lat: 43.6382, lon: -79.3834, alt: 78.0 },
@@ -247,6 +247,7 @@ async function main() {
     },
     {
       name: 'BMO Field Soccer Match',
+      eventLabel: 'evt-bmo-soccer-2026',
       session: soccerDetail.json.session,
       waypoints: [
         { lat: 43.63310, lon: -79.41860, alt: 85.0 },
@@ -261,7 +262,7 @@ async function main() {
     },
   ];
 
-  console.log(`6) Publishing 3 unique trackers (${TRACKER_IDS.join(', ')}) simultaneously to ${profile.trackingTopic}...`);
+  console.log(`6) Publishing 3 unique trackers (${TRACKER_IDS.join(', ')}) simultaneously to ${profile.trackingTopic} (full + shortened JSON keys)...`);
   let totalPublished = 0;
 
   for (const target of targets) {
@@ -277,14 +278,12 @@ async function main() {
 
       const coordsAtStep = TRACKER_IDS.map((trackerId, idx) => {
         const off = TRACKER_OFFSETS_METERS[idx];
-        // Slight per-step jitter (+-0.6m) keeping all 3 trackers within 10m of each other
         const jitterE = Math.sin(step * 1.3 + idx * 2.1) * 0.6;
         const jitterN = Math.cos(step * 1.1 + idx * 1.7) * 0.6;
         const pt = offsetLatLonMeters(wp.lat, wp.lon, off.eastM + jitterE, off.northM + jitterN);
-        return { trackerId, ...pt, alt: wp.alt + off.altDeltaM };
+        return { trackerId, ...pt, alt: wp.alt + off.altDeltaM, rssi: off.rssi };
       });
 
-      // Assert pairwise spacing stays strictly within 10 meters
       for (let a = 0; a < coordsAtStep.length; a += 1) {
         for (let b = a + 1; b < coordsAtStep.length; b += 1) {
           const dist = haversineMeters(
@@ -297,29 +296,40 @@ async function main() {
         }
       }
 
-      // Publish all 3 trackers at the exact same timestamp
+      // Alternate full-key and shortened-key JSON payloads to exercise both formats
+      const compact = step % 2 === 1;
       for (const c of coordsAtStep) {
-        const bin = encodeBinaryTrackingPayload(0x02, {
-          id: c.trackerId,
-          timestampMs: tsMs,
-          longitude: c.lon,
-          latitude: c.lat,
-          altitudeMeters: c.alt,
-          accuracyMeters: 2.5,
-          speedMetersPerSec: 3.8,
-        });
-        await mqttClient.publish(profile.trackingTopic, bin, 1);
+        const payload = encodeTrackPointJson(
+          {
+            event_id: target.eventLabel,
+            device_id: c.trackerId,
+            timestamp_ms: tsMs,
+            lat: c.lat,
+            lon: c.lon,
+            alt_m: c.alt,
+            accuracy_m: 1.8,
+            fix_quality: 1,
+            satellites: 9,
+            speed_mps: 3.8,
+            rssi: c.rssi,
+            receiver_id: 'receiver-north',
+            source: 'ble',
+            received_at_ms: tsMs + 45,
+            seen_by: ['receiver-north', 'receiver-south'],
+          },
+          { compact },
+        );
+        await mqttClient.publish(profile.trackingTopic, payload, 1);
         totalPublished += 1;
       }
     }
     console.log(
-      `   Published ${target.waypoints.length * TRACKER_IDS.length} points (3 trackers x ${target.waypoints.length} timestamps, <10m spread) for ${target.name}.`,
+      `   Published ${target.waypoints.length * TRACKER_IDS.length} JSON track_point entries (3 trackers x ${target.waypoints.length} timestamps, <10m spread) for ${target.name}.`,
     );
   }
 
   mqttClient.close();
 
-  // Wait briefly for Go router ingestion, then trigger deterministic BulkWrite flush
   await new Promise((r) => setTimeout(r, 400));
   const flushRes = await fetch(`${ROUTER_URL}/flush`);
   const flushJson = await flushRes.json();
@@ -338,7 +348,7 @@ async function main() {
     console.log(`   PASS [${target.name}]: ${foundTrackers.join(', ')}`);
   }
 
-  console.log(`\nALL CHECKS PASSED! Total ${totalPublished} tracker points routed via Mosquitto + Go mqtt-router into both sample sessions.`);
+  console.log(`\nALL CHECKS PASSED! Total ${totalPublished} JSON track_point entries (full + compact keys) routed via Mosquitto + Go mqtt-router into both sample sessions.`);
 }
 
 main().catch((err) => {

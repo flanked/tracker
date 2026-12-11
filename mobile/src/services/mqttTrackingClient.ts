@@ -3,7 +3,7 @@ import {
   encodeMqtt311Disconnect,
   encodeMqtt311PingReq,
   encodeMqtt311Publish,
-  encodeUserTrackingBinary,
+  encodeUserTrackPointJson,
   userTrackingTopic,
   type TelemetryIngestPayload,
 } from '@tracking/shared';
@@ -159,8 +159,8 @@ export class MobileMqttTrackingClient {
   }
 
   /**
-   * Publishes a batch of mobile telemetry samples as binary 4-byte-integer
-   * multitracker MQTT frames on `usertracking/<userId>`.
+   * Publishes a batch of mobile telemetry samples as compact shortened-key UTF-8 JSON
+   * `track_point` payloads (see `mqtt.md`) on `usertracking/<userId>`.
    * Returns true if published over the live MQTT WebSocket, false if disconnected.
    */
   publishUserTrackingSamples(
@@ -173,18 +173,25 @@ export class MobileMqttTrackingClient {
     const topic = userTrackingTopic(userId);
     for (const s of samples) {
       const tsMs = s.recordedAt ? new Date(s.recordedAt).getTime() : Date.now();
-      const binaryPayload = encodeUserTrackingBinary({
-        id: userId,
-        timestampMs: Number.isFinite(tsMs) ? tsMs : Date.now(),
-        longitude: s.longitude,
-        latitude: s.latitude,
-        altitudeMeters: s.altitudeMeters ?? 0,
-        accuracyMeters: s.accuracyMeters ?? 5,
-        speedMetersPerSec: s.speedMetersPerSec ?? 0,
-      });
+      const jsonPayload = encodeUserTrackPointJson(
+        {
+          event_id: s.sessionId && !s.sessionId.startsWith('local-') ? s.sessionId : undefined,
+          user_id: userId,
+          timestamp_ms: Number.isFinite(tsMs) ? tsMs : Date.now(),
+          lat: s.latitude,
+          lon: s.longitude,
+          alt_m: s.altitudeMeters ?? 0,
+          accuracy_m: s.accuracyMeters ?? 5,
+          fix_quality: 1,
+          satellites: s.satellites,
+          speed_mps: s.speedMetersPerSec,
+          source: s.sourceType === 'ble_gnss' || s.sourceType === 'ble_gps' ? 'ble' : 'gps',
+        },
+        { compact: true },
+      );
       const publishPkt = encodeMqtt311Publish({
         topic,
-        payload: binaryPayload,
+        payload: jsonPayload,
         qos: 0,
       });
       this.ws.send(publishPkt);

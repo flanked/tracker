@@ -34,6 +34,14 @@ type PositionDoc struct {
 	AltitudeMeters    float64            `bson:"altitudeMeters,omitempty"`
 	AccuracyMeters    float64            `bson:"accuracyMeters,omitempty"`
 	SpeedMetersPerSec float64            `bson:"speedMetersPerSec,omitempty"`
+	Satellites        int                `bson:"satellites,omitempty"`
+	FixQuality        int                `bson:"fixQuality,omitempty"`
+	RSSI              *int               `bson:"rssi,omitempty"`
+	ReceiverID        string             `bson:"receiverId,omitempty"`
+	Source            string             `bson:"source,omitempty"`
+	EventID           string             `bson:"eventId,omitempty"`
+	SeenBy            []string           `bson:"seenBy,omitempty"`
+	ReceivedAt        *time.Time         `bson:"receivedAt,omitempty"`
 	RecordedAt        time.Time          `bson:"recordedAt"`
 }
 
@@ -51,6 +59,7 @@ type DeviceDoc struct {
 	AltitudeMeters    float64        `bson:"altitudeMeters,omitempty"`
 	AccuracyMeters    float64        `bson:"accuracyMeters,omitempty"`
 	SpeedMetersPerSec float64        `bson:"speedMetersPerSec,omitempty"`
+	Satellites        int            `bson:"satellites,omitempty"`
 	Metadata          map[string]any `bson:"metadata,omitempty"`
 	RecordedAt        time.Time      `bson:"recordedAt"`
 	UpdatedAt         time.Time      `bson:"updatedAt"`
@@ -174,9 +183,20 @@ func (b *BulkBatcher) Flush(parentCtx context.Context) {
 	unordered := options.BulkWrite().SetOrdered(false)
 
 	if len(positions) > 0 {
+		// Deduplicate replayed (sessionId, userId, deviceId, recordedAt) entries via unordered BulkWrite upsert
 		models := make([]mongo.WriteModel, len(positions))
 		for i := range positions {
-			models[i] = mongo.NewInsertOneModel().SetDocument(positions[i])
+			p := positions[i]
+			p.ID = primitive.NilObjectID
+			models[i] = mongo.NewUpdateOneModel().
+				SetFilter(bson.M{
+					"sessionId":  p.SessionID,
+					"userId":     p.UserID,
+					"deviceId":   p.DeviceID,
+					"recordedAt": p.RecordedAt,
+				}).
+				SetUpdate(bson.M{"$set": p}).
+				SetUpsert(true)
 		}
 		if _, err := b.positionsCol.BulkWrite(ctx, models, unordered); err != nil {
 			log.Printf("[bulk-batcher] positions BulkWrite error (%d docs): %v", len(positions), err)

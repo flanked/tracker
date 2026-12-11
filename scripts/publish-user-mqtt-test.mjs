@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * Publishes binary 4-byte-integer multitracker MQTT tracking data over the
- * Mosquitto WebSocket endpoint (`wss://127.0.0.1:443/mqtt`) to `usertracking/<userId>`
- * for our current seeded users, mapped into their sample session time ranges.
+ * Publishes UTF-8 JSON `track_point` MQTT data (both full-key and shortened-key
+ * formats per `mqtt.md`) over the Mosquitto WebSocket endpoint (`wss://127.0.0.1:443/mqtt`)
+ * to `usertracking/<userId>` for our current seeded users, mapped into their
+ * sample session time ranges.
  *
- * Verifies the Go `mqtt-router` service routes the points by time range into MongoDB
- * using BulkWrite and that they are visible via the backend REST API.
+ * Verifies the Go `mqtt-router` service routes & deduplicates the points by time
+ * range into MongoDB using BulkWrite and stores them under each user's `userId`.
  */
 
 import {
   connectUpstreamMqtt,
-  encodeBinaryTrackingPayload,
+  encodeTrackPointJson,
 } from './central-receiver-bridge.mjs';
 
 const API_BASE = (process.env.BACKEND_URL || 'http://127.0.0.1:8080').replace(/\/+$/, '');
@@ -64,19 +65,9 @@ async function main() {
   const runStartMs = new Date(runSession.startedAt).getTime();
   const soccerStartMs = new Date(soccerSession.startedAt).getTime();
 
-  // Current users participating in the BMO Field soccer match (Test User, Maya Chen, Liam Patel)
   const soccerUsers = soccerDetail.json.participants.filter((p) => !p.isAnonymousTracker);
   console.log(
     `   Found ${soccerUsers.length} users in sample soccer session: ${soccerUsers.map((u) => `${u.displayName} (${u.userId})`).join(', ')}`,
-  );
-
-  const beforeRunCount =
-    runDetail.json.tracks.find((t) => t.userId === hostUser.id)?.samples.length ?? 0;
-  const beforeSoccerCounts = new Map(
-    soccerUsers.map((u) => [
-      u.userId,
-      soccerDetail.json.tracks.find((t) => t.userId === u.userId)?.samples.length ?? 0,
-    ]),
   );
 
   console.log(`2) Connecting over MQTT WebSocket (${MQTT_WS_URL}) -> Nginx 443 /mqtt -> Mosquitto 9003...`);
@@ -89,72 +80,90 @@ async function main() {
   });
   assert(mqttClient.connAckOk, `MQTT WS connect failed (code=${mqttClient.connAckCode})`);
 
-  // Publish 5 binary usertracking/<userId> points for Test User in the 5K Waterfront Run time range
+  // Publish 5 usertracking/<userId> JSON track_point entries for Test User in 5K Run (alternating full & shortened keys!)
   const runTopic = `usertracking/${hostUser.id}`;
+  const runTimestamps = [];
   for (let i = 0; i < 5; i += 1) {
-    const payload = encodeBinaryTrackingPayload(0x01, {
-      id: hostUser.id,
-      timestampMs: runStartMs + 120_000 + i * 1000,
-      latitude: 43.6382 + i * 0.00004,
-      longitude: -79.3834 - i * 0.00004,
-      altitudeMeters: 78.5 + i * 0.2,
-      accuracyMeters: 3.2,
-      speedMetersPerSec: 3.4,
-    });
+    const tsMs = runStartMs + 180_000 + i * 1000;
+    runTimestamps.push(tsMs);
+    const compact = i % 2 === 1;
+    const payload = encodeTrackPointJson(
+      {
+        event_id: SAMPLE_RUN_SESSION_ID,
+        user_id: hostUser.id,
+        timestamp_ms: tsMs,
+        lat: 43.6382 + i * 0.00004,
+        lon: -79.3834 - i * 0.00004,
+        alt_m: 78.5 + i * 0.2,
+        accuracy_m: 2.1,
+        fix_quality: 1,
+        satellites: 10,
+        speed_mps: 3.4,
+        source: 'gps',
+      },
+      { compact },
+    );
     await mqttClient.publish(runTopic, payload, 1);
   }
-  console.log(`   Published 5 binary points to ${runTopic} within 5K Run time range.`);
+  console.log(`   Published 5 JSON track_point payloads (full + shortened keys) to ${runTopic} for 5K Run.`);
 
-  // Publish 4 binary usertracking/<userId> points for EACH current user in BMO Field Soccer time range
+  // Publish 4 usertracking/<userId> JSON track_point entries for EACH current user in BMO Field Soccer
+  const soccerTimestamps = [];
   for (let uIdx = 0; uIdx < soccerUsers.length; uIdx += 1) {
     const participant = soccerUsers[uIdx];
     const topic = `usertracking/${participant.userId}`;
     for (let i = 0; i < 4; i += 1) {
-      const payload = encodeBinaryTrackingPayload(0x01, {
-        id: participant.userId,
-        timestampMs: soccerStartMs + 300_000 + i * 1000,
-        latitude: 43.6332 + uIdx * 0.00003 + i * 0.000015,
-        longitude: -79.4186 + uIdx * 0.00003 - i * 0.000015,
-        altitudeMeters: 85.0,
-        accuracyMeters: 2.8,
-        speedMetersPerSec: 4.1 + uIdx * 0.3,
-      });
+      const tsMs = soccerStartMs + 360_000 + i * 1000;
+      if (uIdx === 0) soccerTimestamps.push(tsMs);
+      const compact = i >= 2; // 2 full-key + 2 shortened-key per user
+      const payload = encodeTrackPointJson(
+        {
+          event_id: SAMPLE_SOCCER_SESSION_ID,
+          user_id: participant.userId,
+          timestamp_ms: tsMs,
+          lat: 43.6332 + uIdx * 0.00003 + i * 0.000015,
+          lon: -79.4186 + uIdx * 0.00003 - i * 0.000015,
+          alt_m: 85.0,
+          accuracy_m: 1.8,
+          fix_quality: 1,
+          satellites: 9,
+          speed_mps: 4.1 + uIdx * 0.3,
+          source: 'gps',
+        },
+        { compact },
+      );
       await mqttClient.publish(topic, payload, 1);
     }
-    console.log(`   Published 4 binary points to ${topic} (${participant.displayName}) within BMO Soccer time range.`);
+    console.log(`   Published 4 JSON track_point payloads (2 full + 2 compact) to ${topic} (${participant.displayName}).`);
   }
 
   mqttClient.close();
 
-  // Wait briefly for Mosquitto -> Go router delivery, then trigger deterministic flush
   await new Promise((r) => setTimeout(r, 400));
   const flushRes = await fetch(`${ROUTER_URL}/flush`);
   const flushJson = await flushRes.json();
-  console.log('3) Go mqtt-router stats after flush:', JSON.stringify(flushJson.stats));
+  console.log('3) Go mqtt-router stats after BulkWrite flush:', JSON.stringify(flushJson.stats));
 
   const [afterRun, afterSoccer] = await Promise.all([
     api(`/api/v1/sessions/${SAMPLE_RUN_SESSION_ID}`, { token: hostToken }),
     api(`/api/v1/sessions/${SAMPLE_SOCCER_SESSION_ID}`, { token: hostToken }),
   ]);
 
-  const afterRunCount =
-    afterRun.json.tracks.find((t) => t.userId === hostUser.id)?.samples.length ?? 0;
-  assert(
-    afterRunCount >= beforeRunCount + 5,
-    `Expected >= ${beforeRunCount + 5} samples for ${hostUser.displayName} in 5K Run, got ${afterRunCount}`,
-  );
-
-  for (const u of soccerUsers) {
-    const prev = beforeSoccerCounts.get(u.userId) ?? 0;
-    const next =
-      afterSoccer.json.tracks.find((t) => t.userId === u.userId)?.samples.length ?? 0;
-    assert(
-      next >= prev + 4,
-      `Expected >= ${prev + 4} samples for ${u.displayName} in BMO Soccer, got ${next}`,
-    );
+  const runSamples = afterRun.json.tracks.find((t) => t.userId === hostUser.id)?.samples ?? [];
+  const runTsSet = new Set(runSamples.map((s) => new Date(s.recordedAt).getTime()));
+  for (const ts of runTimestamps) {
+    assert(runTsSet.has(ts), `Missing routed 5K Run point at ${ts}`);
   }
 
-  console.log('PASS: All binary usertracking/<userId> MQTT points routed into matching sample sessions!');
+  for (const u of soccerUsers) {
+    const samples = afterSoccer.json.tracks.find((t) => t.userId === u.userId)?.samples ?? [];
+    const tsSet = new Set(samples.map((s) => new Date(s.recordedAt).getTime()));
+    for (const ts of soccerTimestamps) {
+      assert(tsSet.has(ts), `Missing routed BMO Soccer point for ${u.displayName} at ${ts}`);
+    }
+  }
+
+  console.log('PASS: All full-key & shortened-key usertracking/<userId> JSON track_point messages routed and verified!');
 }
 
 main().catch((err) => {

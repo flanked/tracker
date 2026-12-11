@@ -171,26 +171,34 @@ func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
 				Coordinates: [2]float64{pt.Longitude, pt.Latitude},
 			}
 			devID := "mqtt-user-" + effectiveUID
+			srcType := mapSourceToSourceType(pt.Source, "phone")
 			pos := PositionDoc{
-				ID:                primitive.NewObjectID(),
 				SessionID:         sessIDHex,
 				UserID:            effectiveUID,
 				UserDisplayName:   displayName,
 				DeviceID:          devID,
 				DeviceName:        "Mobile MQTT",
 				EntityID:          effectiveUID,
-				SourceType:        "phone",
+				SourceType:        srcType,
 				Protocol:          "mqtt_ws",
 				Location:          loc,
 				AltitudeMeters:    pt.AltitudeMeters,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
+				Satellites:        pt.Satellites,
+				FixQuality:        pt.FixQuality,
+				RSSI:              pt.RSSI,
+				ReceiverID:        pt.ReceiverID,
+				Source:            pt.Source,
+				EventID:           pt.EventID,
+				SeenBy:            pt.SeenBy,
+				ReceivedAt:        pt.ReceivedAt,
 				RecordedAt:        pt.RecordedAt,
 			}
 			dev := DeviceDoc{
 				ID:                devID,
 				DeviceName:        "Mobile MQTT",
-				SourceType:        "phone",
+				SourceType:        srcType,
 				Protocol:          "mqtt_ws",
 				SessionID:         sessIDHex,
 				UserID:            effectiveUID,
@@ -201,6 +209,7 @@ func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
 				AltitudeMeters:    pt.AltitudeMeters,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
+				Satellites:        pt.Satellites,
 				RecordedAt:        pt.RecordedAt,
 				UpdatedAt:         now,
 			}
@@ -269,8 +278,22 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				Type:        "Point",
 				Coordinates: [2]float64{pt.Longitude, pt.Latitude},
 			}
+			meta := map[string]any{
+				"trackerId":        trackerID,
+				"deviceProfileId":  deviceID,
+				"ownerUserId":      profile.UserID,
+				"anonymousTracker": isAnonymous,
+			}
+			if pt.ReceiverID != "" {
+				meta["receiverId"] = pt.ReceiverID
+			}
+			if pt.Source != "" {
+				meta["source"] = pt.Source
+			}
+			if pt.RSSI != nil {
+				meta["rssi"] = *pt.RSSI
+			}
 			pos := PositionDoc{
-				ID:                primitive.NewObjectID(),
 				SessionID:         sessIDHex,
 				UserID:            attributedUserID,
 				UserDisplayName:   attributedName,
@@ -285,6 +308,14 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				AltitudeMeters:    pt.AltitudeMeters,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
+				Satellites:        pt.Satellites,
+				FixQuality:        pt.FixQuality,
+				RSSI:              pt.RSSI,
+				ReceiverID:        pt.ReceiverID,
+				Source:            pt.Source,
+				EventID:           pt.EventID,
+				SeenBy:            pt.SeenBy,
+				ReceivedAt:        pt.ReceivedAt,
 				RecordedAt:        pt.RecordedAt,
 			}
 			dev := DeviceDoc{
@@ -301,14 +332,10 @@ func (r *SessionRouter) handleDeviceTracking(deviceID, topicTrackerID string, pa
 				AltitudeMeters:    pt.AltitudeMeters,
 				AccuracyMeters:    pt.AccuracyMeters,
 				SpeedMetersPerSec: pt.SpeedMetersPerSec,
-				Metadata: map[string]any{
-					"trackerId":        trackerID,
-					"deviceProfileId":  deviceID,
-					"ownerUserId":      profile.UserID,
-					"anonymousTracker": isAnonymous,
-				},
-				RecordedAt: pt.RecordedAt,
-				UpdatedAt:  now,
+				Satellites:        pt.Satellites,
+				Metadata:          meta,
+				RecordedAt:        pt.RecordedAt,
+				UpdatedAt:         now,
 			}
 			r.batcher.Enqueue(pos, dev, sess.ID, now)
 			r.routedPoints.Add(1)
@@ -523,6 +550,21 @@ func (r *SessionRouter) lookupSessionsForUser(ctx context.Context, userID string
 	}
 	r.mu.Unlock()
 	return sessions, nil
+}
+
+func mapSourceToSourceType(source, fallback string) string {
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "ble":
+		return "ble_gnss"
+	case "wear_os":
+		return "wear_os"
+	case "apple_watch":
+		return "apple_watch"
+	case "gps", "phone":
+		return "phone"
+	default:
+		return fallback
+	}
 }
 
 func (r *SessionRouter) Stats() RouterStats {

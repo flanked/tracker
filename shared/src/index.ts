@@ -1603,4 +1603,4 @@ export function resolveUpstreamTlsPolicy(
 
 export * from './kalman.js';
 export * from './checksum.js';
-export * from './mqttBinary.js';
+export * from './mqttPayload.js';

@@ -306,8 +306,8 @@ The dedicated Wear OS Kotlin app lives in [`wearos/`](./wearos) and uses the sam
   - WebSocket port **`9003`**: MQTT-over-WebSocket listener (proxied externally by Nginx port `443` at `/mqtt`).
 - **Go Session Tracking Router (`tracking-mqtt-router`, `172.28.0.25`)**:
   - Subscribes to `devicetracking/+`, `devicetracking/+/+`, and `usertracking/+` on Mosquitto.
-  - Queries MongoDB for device ownership/session attachments and user session participation, routes points whose timestamp falls within a session's time range, and writes to MongoDB using unordered **`BulkWrite`** (`insertBulk`).
-  - Decodes the 4-byte integer binary multitracker format (`userId`/`trackerId`, `timestampSec:u32`, `lonE7:i32`, `latE7:i32`, `altCm:i32`, `accCm:u32` + optional `speed`/`ms`) as well as JSON payloads.
+  - Queries MongoDB for device ownership/session attachments and user session participation, routes points whose timestamp falls within a session's time range, and writes/deduplicates into MongoDB using unordered **`BulkWrite`**.
+  - Decodes UTF-8 JSON `track_point` payloads matching [`mqtt.md`](./mqtt.md) and `multitracking/mqtt.md` — supporting both **full keys** (`device_id`/`user_id`, `timestamp_ms`, `lat`, `lon`, `alt_m`, `accuracy_m`, `fix_quality`, `satellites`, `rssi`, `receiver_id`, `source`, `received_at_ms`, `seen_by`) and **shortened compact keys** (`d`/`u`, `t`, `la`, `lo`, `al`, `ac`, `fq`, `sa`, `rs`, `rx`, `sr`, `rt`, `sb`).
 - **Nginx (`tracking-web`, `172.28.0.30`)**:
   - **Port `80`**: HTTP → `301` redirect to `https://<host>` (port `443`).
   - **Port `443`**: HTTPS web portal, `/api/`, `/ws`, and **`/mqtt`** → `mosquitto:9003`.

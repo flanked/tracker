@@ -115,6 +115,13 @@ export interface PositionDocument {
   batteryPercent?: number;
   satellites?: number;
   hdop?: number;
+  fixQuality?: number;
+  rssi?: number;
+  receiverId?: string;
+  source?: string;
+  eventId?: string;
+  seenBy?: string[];
+  receivedAt?: Date;
   recordedAt: Date;
 }
 
