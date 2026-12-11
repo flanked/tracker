@@ -1701,12 +1701,13 @@ export function App() {
                             <span className="muted">{prof.description}</span>
                           )}
                           <span className="muted">
-                            WS: {prof.wsPath} • TCP TLS: :8883
+                            Publish: <code>{prof.trackingTopic ?? `devicetracking/${prof.id}`}</code> • Config sub:{' '}
+                            <code>{prof.configTopic ?? `deviceconfig/${prof.id}`}</code>
                             {prof.tokenRevokedAt && !prof.hasActiveToken
                               ? ` • Revoked: ${new Date(prof.tokenRevokedAt).toLocaleString()}`
-                              : prof.lastConnectedAt
-                                ? ` • Last connected: ${new Date(prof.lastConnectedAt).toLocaleString()}`
-                                : ' • Never connected'}
+                              : prof.lastConfigPushedAt
+                                ? ` • Config pushed: ${new Date(prof.lastConfigPushedAt).toLocaleString()}`
+                                : ''}
                           </span>
                           <div className="device-profile-actions">
                             <button

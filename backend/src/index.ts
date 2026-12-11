@@ -11,8 +11,7 @@ import { MockEmailInviteService } from './services/emailInviteService.js';
 import { SocialService } from './services/socialService.js';
 import { seedSampleSessionsForUser } from './services/sampleSessions.js';
 import { RealtimeHub } from './ws/realtimeHub.js';
-import { DeviceMqttBridge } from './ws/deviceMqttBridge.js';
-import { MqttTcpServer } from './ws/mqttTcpServer.js';
+import { MqttConfigPublisher } from './services/mqttConfigPublisher.js';
 import { registerApiRoutes } from './routes/api.js';
 
 async function ensureDevTestUser(
@@ -126,13 +125,11 @@ async function main(): Promise<void> {
   const emailInvites = new MockEmailInviteService(app.log);
   const social = new SocialService(mongo, emailInvites, config.publicWebUrl);
   const hub = new RealtimeHub();
-  const deviceMqttBridge = new DeviceMqttBridge(deviceProfiles, tracking, hub);
-  const mqttTcpServer = new MqttTcpServer(
-    config.host,
-    config.mqttPort,
-    deviceMqttBridge,
-    app.log,
-  );
+  const mqttConfigPublisher = new MqttConfigPublisher({
+    host: config.mqttBrokerHost,
+    port: config.mqttBrokerPort,
+    log: app.log,
+  });
 
   registerApiRoutes(app, {
     config,
@@ -142,7 +139,7 @@ async function main(): Promise<void> {
     deviceProfiles,
     social,
     hub,
-    deviceMqttBridge,
+    mqttConfigPublisher,
   });
 
   // Periodically stop active sessions that have passed their scheduled end time
@@ -169,7 +166,7 @@ async function main(): Promise<void> {
   const shutdown = async (signal: string) => {
     clearInterval(expiryTimer);
     app.log.info({ signal }, 'Shutting down tracking backend');
-    await mqttTcpServer.close();
+    await mqttConfigPublisher.close();
     await app.close();
     await tracking.shutdownBatcher();
     await mongo.close();
@@ -183,7 +180,7 @@ async function main(): Promise<void> {
     port: config.port,
     host: config.host,
   });
-  await mqttTcpServer.start();
+  mqttConfigPublisher.start();
 
   if (config.nodeEnv === 'development' && config.devTestUser) {
     const seededUser = await ensureDevTestUser(

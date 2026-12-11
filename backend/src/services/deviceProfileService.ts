@@ -1,11 +1,13 @@
 import crypto from 'node:crypto';
 import { ObjectId } from 'mongodb';
-import type {
-  CreateDeviceProfileRequest,
-  DeviceProfile,
-  DeviceProfileWithTokenResponse,
-  RevokeDeviceTokenResponse,
-  UpdateDeviceProfileRequest,
+import {
+  deviceConfigTopic,
+  deviceTrackingTopic,
+  type CreateDeviceProfileRequest,
+  type DeviceProfile,
+  type DeviceProfileWithTokenResponse,
+  type RevokeDeviceTokenResponse,
+  type UpdateDeviceProfileRequest,
 } from '@tracking/shared';
 import type { DeviceProfileDocument, MongoTrackingDatabase } from '../db/mongo.js';
 
@@ -26,8 +28,9 @@ function generateDeviceAccessToken(): {
 }
 
 function toDeviceProfile(doc: DeviceProfileDocument): DeviceProfile {
+  const id = doc._id?.toHexString() ?? '';
   return {
-    id: doc._id?.toHexString() ?? '',
+    id,
     userId: doc.userId,
     name: doc.name,
     description: doc.description,
@@ -35,6 +38,10 @@ function toDeviceProfile(doc: DeviceProfileDocument): DeviceProfile {
     tokenPreview: doc.tokenHash ? doc.tokenPreview : '',
     tokenRevokedAt: doc.tokenRevokedAt?.toISOString(),
     wsPath: '/mqtt',
+    trackingTopic: id ? deviceTrackingTopic(id) : undefined,
+    configTopic: id ? deviceConfigTopic(id) : undefined,
+    lastConfig: doc.lastConfig,
+    lastConfigPushedAt: doc.lastConfigPushedAt?.toISOString(),
     lastConnectedAt: doc.lastConnectedAt?.toISOString(),
     createdAt: doc.createdAt.toISOString(),
     updatedAt: doc.updatedAt.toISOString(),
@@ -166,6 +173,26 @@ export class DeviceProfileService {
       profile: toDeviceProfile(res),
       revoked: true,
     };
+  }
+
+  async saveLastConfig(
+    userId: string,
+    profileId: string,
+    config: Record<string, unknown>,
+  ): Promise<DeviceProfile> {
+    if (!ObjectId.isValid(profileId)) {
+      throw new Error('Invalid device profile ID.');
+    }
+    const now = new Date();
+    const res = await this.mongo.collections.deviceProfiles.findOneAndUpdate(
+      { _id: new ObjectId(profileId), userId },
+      { $set: { lastConfig: config, lastConfigPushedAt: now, updatedAt: now } },
+      { returnDocument: 'after' },
+    );
+    if (!res) {
+      throw new Error('Device profile not found.');
+    }
+    return toDeviceProfile(res);
   }
 
   async getOwnedProfileById(

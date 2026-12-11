@@ -16,7 +16,7 @@ import type { DeviceProfileService } from '../services/deviceProfileService.js';
 import type { SocialService } from '../services/socialService.js';
 import { seedSampleSessionsForUser } from '../services/sampleSessions.js';
 import type { RealtimeHub } from '../ws/realtimeHub.js';
-import type { DeviceMqttBridge } from '../ws/deviceMqttBridge.js';
+import type { MqttConfigPublisher } from '../services/mqttConfigPublisher.js';
 
 const sourceTypeEnum = z.enum([
   'wear_os',
@@ -240,10 +240,19 @@ export function registerApiRoutes(
     deviceProfiles: DeviceProfileService;
     social: SocialService;
     hub: RealtimeHub;
-    deviceMqttBridge: DeviceMqttBridge;
+    mqttConfigPublisher: MqttConfigPublisher;
   },
 ): void {
-  const { config, auth, mongo, tracking, deviceProfiles, social, hub, deviceMqttBridge } = deps;
+  const {
+    config,
+    auth,
+    mongo,
+    tracking,
+    deviceProfiles,
+    social,
+    hub,
+    mqttConfigPublisher,
+  } = deps;
 
   app.get('/health', async (_request, reply) => {
     try {
@@ -252,7 +261,8 @@ export function registerApiRoutes(
         status: mongoOk ? 'ok' : 'degraded',
         database: 'mongodb-gis',
         productionMode: config.productionMode,
-        mqttPort: config.mqttPort,
+        mqttBroker: `${config.mqttBrokerHost}:${config.mqttBrokerPort}`,
+        mqttConfigPublisherConnected: mqttConfigPublisher.isConnected,
         wsConnections: hub.connectionCount,
         telemetryBatcher: tracking.getBatcherStats(),
         timestamp: new Date().toISOString(),
@@ -355,7 +365,11 @@ export function registerApiRoutes(
     const user = await requireUser(auth, request, reply);
     if (!user) return;
     const profiles = await deviceProfiles.listForUser(user.id);
-    return { profiles, wsPath: '/mqtt', mqttTcpPort: config.mqttPort };
+    return {
+      profiles,
+      wsPath: '/mqtt',
+      mqttBrokerPort: config.mqttBrokerPort,
+    };
   });
 
   app.post('/api/v1/device-profiles', async (request, reply) => {
@@ -370,6 +384,14 @@ export function registerApiRoutes(
     }
     try {
       const created = await deviceProfiles.createProfile(user.id, parsed.data);
+      void mqttConfigPublisher.publishDeviceConfig(created.profile.id, {
+        event: 'profile_created',
+        userId: user.id,
+        name: created.profile.name,
+        description: created.profile.description,
+        active: true,
+        trackingTopic: created.profile.trackingTopic,
+      });
       return reply.code(201).send(created);
     } catch (err) {
       return reply.code(400).send({
@@ -391,10 +413,64 @@ export function registerApiRoutes(
     }
     try {
       const profile = await deviceProfiles.updateProfile(user.id, profileId, parsed.data);
+      void mqttConfigPublisher.publishDeviceConfig(profile.id, {
+        event: 'profile_updated',
+        userId: user.id,
+        name: profile.name,
+        description: profile.description,
+        active: profile.hasActiveToken,
+        trackingTopic: profile.trackingTopic,
+      });
       return { profile };
     } catch (err) {
       return reply.code(404).send({
         error: err instanceof Error ? err.message : 'Device profile not found',
+      });
+    }
+  });
+
+  app.post('/api/v1/device-profiles/:profileId/config', async (request, reply) => {
+    const user = await requireUser(auth, request, reply);
+    if (!user) return;
+    const { profileId } = request.params as { profileId: string };
+    const parsed = z
+      .object({
+        config: z.record(z.unknown()),
+        retain: z.boolean().optional(),
+      })
+      .safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Valid JSON config object is required.',
+        issues: parsed.error.issues,
+      });
+    }
+    try {
+      const profile = await deviceProfiles.saveLastConfig(
+        user.id,
+        profileId,
+        parsed.data.config,
+      );
+      const pub = await mqttConfigPublisher.publishDeviceConfig(
+        profile.id,
+        {
+          event: 'device_config',
+          userId: user.id,
+          name: profile.name,
+          active: profile.hasActiveToken,
+          trackingTopic: profile.trackingTopic,
+          config: parsed.data.config,
+        },
+        parsed.data.retain ?? true,
+      );
+      return {
+        published: pub.published,
+        topic: pub.topic,
+        profile,
+      };
+    } catch (err) {
+      return reply.code(404).send({
+        error: err instanceof Error ? err.message : 'Unable to push device config',
       });
     }
   });
@@ -405,10 +481,11 @@ export function registerApiRoutes(
     const { profileId } = request.params as { profileId: string };
     try {
       const rotated = await deviceProfiles.regenerateToken(user.id, profileId);
-      deviceMqttBridge.disconnectProfileSockets(
-        profileId,
-        'Device access token was regenerated',
-      );
+      void mqttConfigPublisher.publishDeviceConfig(profileId, {
+        event: 'token_regenerated',
+        userId: user.id,
+        active: true,
+      });
       return rotated;
     } catch (err) {
       return reply.code(404).send({
@@ -423,10 +500,11 @@ export function registerApiRoutes(
     const { profileId } = request.params as { profileId: string };
     try {
       const revoked = await deviceProfiles.revokeToken(user.id, profileId);
-      deviceMqttBridge.disconnectProfileSockets(
-        profileId,
-        'Device access token was revoked',
-      );
+      void mqttConfigPublisher.publishDeviceConfig(profileId, {
+        event: 'token_revoked',
+        userId: user.id,
+        active: false,
+      });
       return revoked;
     } catch (err) {
       return reply.code(404).send({
@@ -444,7 +522,11 @@ export function registerApiRoutes(
       if (!deleted) {
         return reply.code(404).send({ error: 'Device profile not found.' });
       }
-      deviceMqttBridge.disconnectProfileSockets(profileId, 'Device profile deleted');
+      void mqttConfigPublisher.publishDeviceConfig(profileId, {
+        event: 'profile_deleted',
+        userId: user.id,
+        active: false,
+      });
       return { deleted: true, profileId };
     } catch (err) {
       return reply.code(400).send({
@@ -471,6 +553,16 @@ export function registerApiRoutes(
         parsed.data.deviceProfileId,
         user,
       );
+      void mqttConfigPublisher.publishDeviceConfig(parsed.data.deviceProfileId, {
+        event: 'session_attached',
+        userId: user.id,
+        sessionId: session.id,
+        locationName: session.locationName,
+        startedAt: session.startedAt,
+        endedAt: session.endedAt,
+        scheduledStartAt: session.scheduledStartAt,
+        scheduledEndAt: session.scheduledEndAt,
+      });
       hub.broadcastSessionStatus(session);
       return { session };
     } catch (err) {
@@ -1165,12 +1257,5 @@ export function registerApiRoutes(
     socket.on('close', () => {
       hub.unregister(socket);
     });
-  });
-
-  // MQTT-over-WebSocket endpoint: /mqtt
-  // Authenticates the connecting device using MQTT CONNECT username=userId and
-  // password=DAT (or JSON handshake {"type":"handshake","userId":"...","token":"..."}).
-  app.get('/mqtt', { websocket: true }, (socket, request) => {
-    deviceMqttBridge.handleConnection(socket, request);
   });
 }

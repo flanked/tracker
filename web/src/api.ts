@@ -10,6 +10,7 @@ import type {
   FollowedUserEventsResponse,
   InviteFriendResponse,
   PositionHistorySample,
+  PushDeviceConfigResponse,
   RegisterRequest,
   RevokeDeviceTokenResponse,
   SessionDetailResponse,
@@ -364,6 +365,22 @@ export const webApi = {
     return requestJson<RevokeDeviceTokenResponse>(
       `/api/v1/device-profiles/${encodeURIComponent(profileId)}/revoke-token`,
       { method: 'POST', body: JSON.stringify({}) },
+      token,
+    );
+  },
+
+  pushDeviceProfileConfig(
+    token: string,
+    profileId: string,
+    config: Record<string, unknown>,
+    retain = true,
+  ): Promise<PushDeviceConfigResponse> {
+    return requestJson<PushDeviceConfigResponse>(
+      `/api/v1/device-profiles/${encodeURIComponent(profileId)}/config`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ config, retain }),
+      },
       token,
     );
   },

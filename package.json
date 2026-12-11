@@ -19,6 +19,8 @@
     "dev:backend": "npm --workspace=backend run dev",
     "dev:web": "npm --workspace=web run dev",
     "seed:test-user": "node scripts/seed-test-user.mjs",
+    "test:mqtt:users": "node scripts/publish-user-mqtt-test.mjs",
+    "test:mqtt:nate-device": "node scripts/publish-nate-device-trackers.mjs",
     "typecheck": "npm --workspace=shared run typecheck && npm --workspace=backend run typecheck && npm --workspace=mobile run typecheck && npm --workspace=web run typecheck",
     "docker:up": "docker compose up --build",
     "docker:down": "docker compose down"

@@ -20,6 +20,46 @@ services:
       retries: 5
       start_period: 10s
 
+  mosquitto:
+    image: eclipse-mosquitto:2
+    container_name: tracking-mosquitto
+    restart: unless-stopped
+    ports:
+      - '${MQTT_TCP_PORT:-1883}:1883'
+      - '${MQTT_WS_PORT:-9003}:9003'
+    volumes:
+      - ./infra/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - mosquitto_data:/mosquitto/data
+    networks:
+      tracking_net:
+        ipv4_address: ${MOSQUITTO_IP:-172.28.0.40}
+
+  mqtt-router:
+    build:
+      context: .
+      dockerfile: mqtt-router/Dockerfile
+    container_name: tracking-mqtt-router
+    restart: unless-stopped
+    depends_on:
+      mongo:
+        condition: service_healthy
+      mosquitto:
+        condition: service_started
+    ports:
+      - '${MQTT_ROUTER_HEALTH_PORT:-18090}:8090'
+    networks:
+      tracking_net:
+        ipv4_address: ${MQTT_ROUTER_IP:-172.28.0.25}
+    environment:
+      MONGODB_URI: ${MONGODB_URI:-mongodb://mongo:27017/tracking}
+      MONGODB_DB: ${MONGODB_DB:-tracking}
+      MQTT_BROKER_URL: tcp://mosquitto:1883
+      MQTT_CLIENT_ID: tracking-go-session-router
+      HEALTH_ADDR: ':8090'
+      BULK_FLUSH_MS: ${TELEMETRY_BATCH_FLUSH_MS:-150}
+      BULK_MAX_SIZE: ${TELEMETRY_BATCH_MAX_SIZE:-500}
+      CACHE_TTL_MS: ${ROUTING_CACHE_TTL_MS:-3000}
+
   backend:
     build:
       context: .
@@ -29,15 +69,17 @@ services:
     depends_on:
       mongo:
         condition: service_healthy
+      mosquitto:
+        condition: service_started
     ports:
       - '${PORT:-8080}:8080'
-      - '${MQTT_TCP_PORT:-1883}:1883'
     networks:
       tracking_net:
         ipv4_address: ${BACKEND_IP:-172.28.0.20}
     environment:
       PORT: 8080
-      MQTT_PORT: ${MQTT_PORT:-1883}
+      MQTT_BROKER_HOST: ${MQTT_BROKER_HOST:-mosquitto}
+      MQTT_BROKER_PORT: ${MQTT_BROKER_PORT:-1883}
       HOST: 0.0.0.0
       NODE_ENV: ${NODE_ENV:-development}
       PRODUCTION_MODE: ${PRODUCTION_MODE:-false}
@@ -70,6 +112,7 @@ services:
     restart: unless-stopped
     depends_on:
       - backend
+      - mosquitto
     ports:
       - '${WEB_HTTP_PORT:-80}:80'
       - '${WEB_HTTPS_PORT:-443}:443'
@@ -90,6 +133,7 @@ services:
 
 volumes:
   mongo_data:
+  mosquitto_data:
 
 networks:
   tracking_net:

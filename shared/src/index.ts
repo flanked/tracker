@@ -265,9 +265,26 @@ export interface DeviceProfile {
   tokenPreview: string;
   tokenRevokedAt?: string;
   wsPath: string;
+  /** MQTT topic where this device publishes tracker telemetry (`devicetracking/<profileId>`) */
+  trackingTopic?: string;
+  /** MQTT topic this device subscribes to for backend configuration pushes (`deviceconfig/<profileId>`) */
+  configTopic?: string;
+  lastConfig?: Record<string, unknown>;
+  lastConfigPushedAt?: string;
   lastConnectedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PushDeviceConfigRequest {
+  config: Record<string, unknown>;
+  retain?: boolean;
+}
+
+export interface PushDeviceConfigResponse {
+  published: boolean;
+  topic: string;
+  profile: DeviceProfile;
 }
 
 export interface CreateDeviceProfileRequest {
@@ -1586,3 +1603,4 @@ export function resolveUpstreamTlsPolicy(
 
 export * from './kalman.js';
 export * from './checksum.js';
+export * from './mqttBinary.js';

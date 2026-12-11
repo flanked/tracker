@@ -300,12 +300,23 @@ The dedicated Wear OS Kotlin app lives in [`wearos/`](./wearos) and uses the sam
   - **Default (local dev):** Automatically generates a self-signed x509 certificate on startup (`CN=${TLS_COMMON_NAME:-localhost}`).
   - **Custom private certificate via env:** Provide your own certificate and key via `TLS_CERT_PEM` + `TLS_KEY_PEM`, `TLS_CERT_B64` + `TLS_KEY_B64`, or `TLS_CERT_PATH` + `TLS_KEY_PATH`.
 
-### Nginx Reverse Proxy Ports & MQTT 3.1.1 / 5.0 Support
-- **Port `80`**: HTTP → `301` redirect to `https://<host>` (port `443`).
-- **Port `443`**: HTTPS web portal, `/api/`, `/ws`, and **`/mqtt`** (MQTT-over-WebSocket supporting native **MQTT 3.1.1 / 5.0** with `Sec-WebSocket-Protocol: mqtt` or JSON handshake).
-- **Port `8883`**: Nginx `stream` TLS termination proxying decrypted TCP MQTT traffic directly to backend TCP port **`1883`** (`mqtts://<host>:8883`).
-- Authenticate with the user's **UID** (shown in a read-only textbox in Device Profiles) as MQTT `CONNECT` **`username`** and a non-revoked **Device Access Token (DAT)** as **`password`** (or MQTT 5.0 `Authentication Data`). Tokens can be generated, regenerated, or **revoked** (cleared from MongoDB and immediately disconnected).
-- Attach one or more of your Device Profiles to a session in the UI (or via `POST /api/v1/sessions/:sessionId/device-profiles`) so incoming MQTT tracker traffic authenticated with that device token automatically routes into that session.
+### Mosquitto Broker, Go Session Router, & Nginx Reverse Proxy Ports
+- **Mosquitto (`tracking-mosquitto`, `172.28.0.40`)**:
+  - TCP port **`1883`**: native MQTT broker (proxied externally by Nginx port `8883` TLS stream, and connected to by the Node backend for device config pushes on `deviceconfig/<deviceId>` and by the Go session tracking router).
+  - WebSocket port **`9003`**: MQTT-over-WebSocket listener (proxied externally by Nginx port `443` at `/mqtt`).
+- **Go Session Tracking Router (`tracking-mqtt-router`, `172.28.0.25`)**:
+  - Subscribes to `devicetracking/+`, `devicetracking/+/+`, and `usertracking/+` on Mosquitto.
+  - Queries MongoDB for device ownership/session attachments and user session participation, routes points whose timestamp falls within a session's time range, and writes to MongoDB using unordered **`BulkWrite`** (`insertBulk`).
+  - Decodes the 4-byte integer binary multitracker format (`userId`/`trackerId`, `timestampSec:u32`, `lonE7:i32`, `latE7:i32`, `altCm:i32`, `accCm:u32` + optional `speed`/`ms`) as well as JSON payloads.
+- **Nginx (`tracking-web`, `172.28.0.30`)**:
+  - **Port `80`**: HTTP → `301` redirect to `https://<host>` (port `443`).
+  - **Port `443`**: HTTPS web portal, `/api/`, `/ws`, and **`/mqtt`** → `mosquitto:9003`.
+  - **Port `8883`**: Nginx `stream` TLS termination → `mosquitto:1883`.
+- **Node Backend (`tracking-backend`, `172.28.0.20`)**:
+  - Connects to `mosquitto:1883` as an MQTT client to push device configuration updates to `deviceconfig/<deviceProfileId>` (`POST /api/v1/device-profiles/:profileId/config`); no longer routes MQTT tracking telemetry directly.
+- **Test Scripts**:
+  - `npm run test:mqtt:users` — publishes binary `usertracking/<userId>` MQTT data for current sample users over `wss://127.0.0.1:443/mqtt`.
+  - `npm run test:mqtt:nate-device` — attaches a Device Profile for user **Nate** (`nate@test.internal`) to the sample sessions, verifies `deviceconfig/<deviceId>` push delivery, and streams 3 unique trackers (`TRK-NATE-01..03`) within 10 m of each other over `mqtts://127.0.0.1:8883`.
 
 ### Production Mode (Systemd Service Files)
 Systemd unit templates are provided in [`deploy/systemd/`](./deploy/systemd):

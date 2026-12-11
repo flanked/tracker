@@ -761,7 +761,10 @@ export class TrackingService {
     } else if (input.sessionId && ObjectId.isValid(input.sessionId)) {
       doc = await this.mongo.collections.sessions.findOne({
         _id: new ObjectId(input.sessionId),
-        visibility: 'public_event',
+        $or: [
+          { visibility: 'public_event' },
+          { invitedEmails: user.email.toLowerCase() },
+        ],
       });
     }
 

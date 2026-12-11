@@ -13,7 +13,8 @@ export interface AppConfig {
   nodeEnv: string;
   productionMode: boolean;
   port: number;
-  mqttPort: number;
+  mqttBrokerHost: string;
+  mqttBrokerPort: number;
   host: string;
   corsOrigin: string;
   logLevel: string;
@@ -34,7 +35,10 @@ export interface AppConfig {
 
 export function loadConfig(): AppConfig {
   const port = Number.parseInt(process.env.PORT ?? '8080', 10);
-  const mqttPort = Number.parseInt(process.env.MQTT_PORT ?? '1883', 10);
+  const mqttBrokerPort = Number.parseInt(
+    process.env.MQTT_BROKER_PORT ?? process.env.MQTT_PORT ?? '1883',
+    10,
+  );
   const positionTtlSeconds = Number.parseInt(
     process.env.POSITION_TTL_SECONDS ?? '2592000',
     10,
@@ -76,7 +80,8 @@ export function loadConfig(): AppConfig {
     nodeEnv,
     productionMode,
     port: Number.isFinite(port) ? port : 8080,
-    mqttPort: Number.isFinite(mqttPort) ? mqttPort : 1883,
+    mqttBrokerHost: process.env.MQTT_BROKER_HOST ?? 'mosquitto',
+    mqttBrokerPort: Number.isFinite(mqttBrokerPort) ? mqttBrokerPort : 1883,
     host: process.env.HOST ?? '0.0.0.0',
     corsOrigin: process.env.CORS_ORIGIN ?? '*',
     logLevel: process.env.LOG_LEVEL ?? 'info',

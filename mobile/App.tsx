@@ -90,6 +90,10 @@ import {
   type EventNotificationRecord,
 } from './src/services/eventNotificationService';
 import { TrackingClient } from './src/services/trackingClient';
+import {
+  MobileMqttTrackingClient,
+  resolveMobileMqttWsUrl,
+} from './src/services/mqttTrackingClient';
 import { LoginPanel } from './src/components/LoginPanel';
 import { TrackControlPanel } from './src/components/TrackControlPanel';
 import { UpcomingEventsPanel } from './src/components/UpcomingEventsPanel';
@@ -259,6 +263,9 @@ export default function App() {
   targetRateHzRef.current = sampleRateHz;
 
   const clientRef = useRef<TrackingClient>(new TrackingClient(DEFAULT_ENDPOINT_CONFIG));
+  const mqttTrackingClientRef = useRef<MobileMqttTrackingClient>(
+    new MobileMqttTrackingClient(),
+  );
   const bleRef = useRef<BleGpsService>(new BleGpsService());
   const phoneLocRef = useRef<PhoneLocationService>(new PhoneLocationService());
   const imuRef = useRef<ImuSensorService>(new ImuSensorService());
@@ -528,7 +535,25 @@ export default function App() {
     [sessions],
   );
 
-  // Flush queued telemetry samples to backend at configured interval (100ms..1000ms)
+  // Maintain MQTT-over-WebSocket connection for binary usertracking/<userId> publishing
+  useEffect(() => {
+    const authTok = authTokenRef.current;
+    if (!user || !authTok) {
+      mqttTrackingClientRef.current.disconnect();
+      return;
+    }
+    const mqttUrl = resolveMobileMqttWsUrl(config);
+    mqttTrackingClientRef.current.connect({
+      url: mqttUrl,
+      userId: user.id,
+      authToken: authTok,
+    });
+    return () => {
+      mqttTrackingClientRef.current.disconnect();
+    };
+  }, [user?.id, config.apiBaseUrl, config.mqttWsUrl]);
+
+  // Flush queued telemetry samples over MQTT binary usertracking/<userId> (with HTTP fallback)
   useEffect(() => {
     if (!activeSession) return;
     const flushIntervalMs = Math.max(250, Math.round(1000 / Math.min(4, sampleRateHz)));
@@ -539,6 +564,25 @@ export default function App() {
         // Offline-only session: samples are already persisted locally for upload on reconnect
         return;
       }
+
+      const currentUserId = userRef.current?.id;
+      const publishedViaMqtt =
+        currentUserId &&
+        mqttTrackingClientRef.current.publishUserTrackingSamples(
+          currentUserId,
+          queued,
+        );
+
+      if (publishedViaMqtt) {
+        const prevCount = uploadedSampleCountRef.current[activeSession.id] ?? 0;
+        const nextCount = prevCount + queued.length;
+        uploadedSampleCountRef.current[activeSession.id] = nextCount;
+        void updateLocalSyncMeta(activeSession.id, {
+          uploadedSampleCount: nextCount,
+        });
+        return;
+      }
+
       void clientRef.current
         .ingestSessionBatch(activeSession.id, queued)
         .then(() => {

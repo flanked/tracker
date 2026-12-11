@@ -139,8 +139,47 @@ export function encodeMqttPingReq() {
   return Buffer.from([0xc0, 0x00]);
 }
 
+export function encodeMqttSubscribe({ protocolVersion = 5, packetId = 1, topic, qos = 1 }) {
+  const idBuf = Buffer.allocUnsafe(2);
+  idBuf.writeUInt16BE(packetId, 0);
+  const parts = [idBuf];
+  if (protocolVersion === 5) parts.push(Buffer.from([0x00])); // properties length
+  parts.push(encodeUtf8(topic), Buffer.from([qos & 0x03]));
+  return buildMqttPacket(0x82, Buffer.concat(parts));
+}
+
 export function encodeMqttDisconnect(protocolVersion = 5) {
   return protocolVersion === 5 ? Buffer.from([0xe0, 0x00]) : Buffer.from([0xe0, 0x00]);
+}
+
+/**
+ * Encodes the 4-byte integer binary multitracker payload matching
+ * shared/src/mqttBinary.ts and mqtt-router/codec.go.
+ *   version = 0x01 (usertracking/<userId>) or 0x02 (devicetracking/<deviceId>)
+ */
+export function encodeBinaryTrackingPayload(
+  version,
+  { id, timestampMs, longitude, latitude, altitudeMeters = 0, accuracyMeters = 5, speedMetersPerSec = 0 },
+) {
+  const idBuf = Buffer.from(String(id).trim(), 'utf8');
+  const buf = Buffer.allocUnsafe(2 + idBuf.length + 24);
+  buf[0] = version;
+  buf[1] = idBuf.length;
+  idBuf.copy(buf, 2);
+
+  const tsMs = Math.max(0, Math.round(timestampMs));
+  const tsSec = Math.floor(tsMs / 1000) >>> 0;
+  const millis = tsMs % 1000;
+  const base = 2 + idBuf.length;
+
+  buf.writeUInt32BE(tsSec, base + 0);
+  buf.writeInt32BE(Math.round(longitude * 1e7), base + 4);
+  buf.writeInt32BE(Math.round(latitude * 1e7), base + 8);
+  buf.writeInt32BE(Math.round(altitudeMeters * 100), base + 12);
+  buf.writeUInt32BE(Math.max(0, Math.round(accuracyMeters * 100)) >>> 0, base + 16);
+  buf.writeUInt16BE(Math.min(65535, Math.max(0, Math.round(speedMetersPerSec * 100))), base + 20);
+  buf.writeUInt16BE(millis, base + 22);
+  return buf;
 }
 
 // --- Minimal RFC 6455 masked WebSocket framing over raw net/tls socket ---
@@ -419,8 +458,13 @@ export async function connectUpstreamMqtt({
     async publish(topic, payloadObj, qos = 1) {
       const packetId = nextPacketId++;
       if (nextPacketId > 65000) nextPacketId = 1;
-      const payload =
-        typeof payloadObj === 'string' ? payloadObj : JSON.stringify(payloadObj);
+      const payload = Buffer.isBuffer(payloadObj)
+        ? payloadObj
+        : payloadObj instanceof Uint8Array
+          ? Buffer.from(payloadObj)
+          : typeof payloadObj === 'string'
+            ? payloadObj
+            : JSON.stringify(payloadObj);
       sendRaw(encodeMqttPublish({ protocolVersion, topic, payload, qos, packetId }));
       if (qos === 1) {
         const ack = await nextMqttBytes();
@@ -430,6 +474,54 @@ export async function connectUpstreamMqtt({
         return { pubAckPacketId: packetId };
       }
       return { pubAckPacketId: null };
+    },
+    async subscribe(topic, qos = 1) {
+      const packetId = nextPacketId++;
+      if (nextPacketId > 65000) nextPacketId = 1;
+      sendRaw(encodeMqttSubscribe({ protocolVersion, packetId, topic, qos }));
+      const subAck = await nextMqttBytes();
+      if ((subAck[0] & 0xf0) !== 0x90) {
+        throw new Error(`Expected SUBACK (0x90), got ${subAck.toString('hex')}`);
+      }
+      return { packetId };
+    },
+    async nextPublishMessage(waitMs = 5000) {
+      const pkt = await nextMqttBytes(waitMs);
+      if ((pkt[0] & 0xf0) !== 0x30) {
+        throw new Error(`Expected PUBLISH (0x30), got ${pkt.toString('hex')}`);
+      }
+      // Decode remaining length VBI accurately and preserve any coalesced trailing packet
+      let offset = 1;
+      let remLen = 0;
+      let mult = 1;
+      while (offset < pkt.length) {
+        const b = pkt[offset++];
+        remLen += (b & 0x7f) * mult;
+        if ((b & 0x80) === 0) break;
+        mult *= 128;
+      }
+      const pktEnd = Math.min(pkt.length, offset + remLen);
+      if (pktEnd < pkt.length) {
+        incomingMqttChunks.unshift(pkt.subarray(pktEnd));
+      }
+      const topicLen = pkt.readUInt16BE(offset);
+      offset += 2;
+      const topic = pkt.subarray(offset, offset + topicLen).toString('utf8');
+      offset += topicLen;
+      const qos = (pkt[0] >> 1) & 0x03;
+      if (qos > 0) offset += 2;
+      if (protocolVersion === 5) {
+        let propLen = 0;
+        let pMult = 1;
+        while (offset < pktEnd) {
+          const b = pkt[offset++];
+          propLen += (b & 0x7f) * pMult;
+          if ((b & 0x80) === 0) break;
+          pMult *= 128;
+        }
+        offset += propLen;
+      }
+      return { topic, payload: pkt.subarray(offset, pktEnd) };
     },
     async ping() {
       sendRaw(encodeMqttPingReq());

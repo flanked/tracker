@@ -27,5 +27,5 @@ RUN npm install --omit=dev --workspace=shared --workspace=backend --include-work
 COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/backend/dist ./backend/dist
 
-EXPOSE 8080 1883
+EXPOSE 8080
 CMD ["node", "backend/dist/index.js"]

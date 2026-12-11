@@ -65,6 +65,8 @@ export interface DeviceProfileDocument {
   tokenHash?: string;
   tokenPreview: string;
   tokenRevokedAt?: Date;
+  lastConfig?: Record<string, unknown>;
+  lastConfigPushedAt?: Date;
   lastConnectedAt?: Date;
   createdAt: Date;
   updatedAt: Date;
