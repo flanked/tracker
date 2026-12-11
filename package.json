@@ -16,7 +16,6 @@
     "build:android:apk": "node scripts/build-android-apk.mjs",
     "build:android:apk:lan": "node scripts/build-android-apk.mjs --lan",
     "wearos:emulator": "node scripts/start-wearos-emulator.mjs",
-    "certs:ca": "bash scripts/generate-dev-ca.sh",
     "dev:backend": "npm --workspace=backend run dev",
     "dev:web": "npm --workspace=web run dev",
     "seed:test-user": "node scripts/seed-test-user.mjs",

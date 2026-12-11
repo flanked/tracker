@@ -15,7 +15,7 @@ COPY web/src ./web/src
 RUN npm --workspace=shared run build && npm --workspace=web run build
 
 FROM nginx:1.27-alpine
-RUN apk add --no-cache openssl ca-certificates
+RUN apk add --no-cache openssl
 RUN mkdir -p /etc/nginx/stream.d /etc/nginx/certs
 
 COPY web/nginx-main.conf /etc/nginx/nginx.conf

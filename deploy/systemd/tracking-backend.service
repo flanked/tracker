@@ -15,7 +15,6 @@ Environment="HOST=0.0.0.0"
 Environment="PUBLIC_WEB_URL=https://tracker.example.com"
 Environment="MONGODB_URI=mongodb://172.28.0.10:27017/tracking"
 Environment="MONGODB_DB=tracking"
-Environment="NODE_EXTRA_CA_CERTS=/etc/tracking-ca/ca.crt"
 EnvironmentFile=-/etc/tracking/backend.env
 ExecStart=/usr/bin/node /opt/tracking/backend/dist/index.js
 Restart=always

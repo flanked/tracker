@@ -292,21 +292,13 @@ The dedicated Wear OS Kotlin app lives in [`wearos/`](./wearos) and uses the sam
 
 ---
 
-## 8. TLS CA Setup, Docker Private Network, & Native MQTT (Ports 443 & 8883)
+## 8. Nginx TLS Reverse Proxy, Docker Private Network, & Native MQTT (Ports 443 & 8883)
 
-### Local x509 Dev Root CA & Auto-Signed Container IP Certificates
-1. Generate the shared local x509 Root CA certificate and private key (`certs/ca/ca.crt` & `certs/ca/ca.key`, gitignored):
-   ```bash
-   npm run certs:ca
-   # or: ./scripts/generate-dev-ca.sh
-   ```
-2. Start the Docker stack (`docker compose up -d --build`):
-   - Containers join the private `tracking_net` bridge network (`172.28.0.0/16`) with static IPs:
-     - `mongo`: `172.28.0.10`
-     - `backend`: `172.28.0.20`
-     - `web` (Nginx TLS reverse proxy): `172.28.0.30`
-   - On startup, the Nginx container detects its Docker IP (`172.28.0.30`), generates a TLS certificate with `SAN=IP:<container_ip>,IP:127.0.0.1,DNS:localhost,...` signed by `certs/ca/ca.crt` + `ca.key`, and installs `ca.crt` into the container's OS trust store.
-   - The `backend` container installs `ca.crt` into both its OS trust store and `NODE_EXTRA_CA_CERTS`, so all containers on `tracking_net` mutually trust each other's CA-signed IP certificates.
+### Nginx TLS Configuration & Trusted Internal Network
+- Containers communicate over plain HTTP/TCP inside the trusted private `tracking_net` bridge network (`172.28.0.0/16`: `mongo` `172.28.0.10`, `backend` `172.28.0.20`, `web`/Nginx `172.28.0.30`) — internal processes do **not** require mutual TLS or a shared local CA.
+- External TLS is terminated at the **Nginx** container (`web`) on ports `443` and `8883`:
+  - **Default (local dev):** Automatically generates a self-signed x509 certificate on startup (`CN=${TLS_COMMON_NAME:-localhost}`).
+  - **Custom private certificate via env:** Provide your own certificate and key via `TLS_CERT_PEM` + `TLS_KEY_PEM`, `TLS_CERT_B64` + `TLS_KEY_B64`, or `TLS_CERT_PATH` + `TLS_KEY_PATH`.
 
 ### Nginx Reverse Proxy Ports & MQTT 3.1.1 / 5.0 Support
 - **Port `80`**: HTTP → `301` redirect to `https://<host>` (port `443`).

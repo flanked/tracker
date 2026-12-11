@@ -14,7 +14,7 @@
  *   TRACKING_DEVICE_ACCESS_TOKEN    Device Access Token (dat_...) sent as MQTT CONNECT password
  *   TRACKING_USER_ID                User UID sent as MQTT CONNECT username
  *   TRACKING_MQTT_VERSION           4 (MQTT 3.1.1) or 5 (MQTT 5.0, default: 5)
- *   TRACKING_CA_CERT                Optional path to CA cert PEM (e.g. /etc/tracking-ca/ca.crt)
+ *   TRACKING_CA_CERT                Optional path to a custom CA cert PEM (if needed)
  */
 
 import crypto from 'node:crypto';
