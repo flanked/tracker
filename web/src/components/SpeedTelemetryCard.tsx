@@ -23,6 +23,8 @@ interface SpeedTelemetryCardProps {
   windowSeconds: number;
   onChangeWindowSeconds: (seconds: number) => void;
   color: string;
+  minimized?: boolean;
+  onToggleMinimized?: () => void;
 }
 
 export function SpeedTelemetryCard({
@@ -40,6 +42,8 @@ export function SpeedTelemetryCard({
   windowSeconds,
   onChangeWindowSeconds,
   color,
+  minimized = false,
+  onToggleMinimized,
 }: SpeedTelemetryCardProps) {
   const summary = computeSpeedWindow(
     track.samples,
@@ -47,7 +51,7 @@ export function SpeedTelemetryCard({
     windowSeconds,
   );
   const maxForScale = Math.max(summary.maxSpeedMetersPerSec, 1);
-  const displayRows = summary.rows.slice(-12); // keep table readable at 10Hz
+  const displayRows = summary.rows.slice(-10); // show 10 latest telemetry metrics
   const activeSample = (() => {
     if (track.samples.length === 0) return null;
     if (cursorTimestampMs === null) return track.samples[track.samples.length - 1];
@@ -101,8 +105,37 @@ export function SpeedTelemetryCard({
           <span className={`pill ${track.isAnonymousTracker ? 'upcoming' : 'active'}`}>
             {track.isAnonymousTracker ? 'MQTT Tracker' : isHost ? 'Host' : 'Player'}
           </span>
+          {onToggleMinimized && (
+            <button
+              type="button"
+              className="widget-minimize-btn"
+              title={
+                minimized
+                  ? 'Expand selected user details'
+                  : 'Minimize selected user details'
+              }
+              onClick={onToggleMinimized}
+            >
+              {minimized ? 'Expand ▸' : 'Minimize ▾'}
+            </button>
+          )}
         </div>
       </div>
+
+      {minimized ? (
+        <button
+          type="button"
+          className="widget-minimized-summary"
+          onClick={onToggleMinimized}
+        >
+          <strong>{summary.currentSpeedMetersPerSec.toFixed(2)} m/s</strong>
+          <span className="muted">
+            • {summary.currentCompassCardinal} • {track.samples.length} pts (click to
+            expand)
+          </span>
+        </button>
+      ) : (
+        <>
 
       {track.isAnonymousTracker && (
         <div className="claim-tracker-banner">
@@ -341,6 +374,8 @@ export function SpeedTelemetryCard({
             </tbody>
           </table>
         </div>
+      )}
+        </>
       )}
     </div>
   );

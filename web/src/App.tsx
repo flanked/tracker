@@ -12,6 +12,8 @@ import {
   getUpcomingSessionsOrdered,
   getUserInitials,
   isAtLeastAge,
+  isSessionEnded,
+  isSessionScheduledForToday,
   isSuperuser,
   isUserPartOfSession,
   MAX_LIVE_POSITION_USERS,
@@ -29,6 +31,7 @@ import {
   type PreferredUpdateRate,
   type SessionDetailResponse,
   type SessionFilterScope,
+  type SessionStateMqttMessage,
   type SocialUserSummary,
   type TrackingSession,
   type UserGender,
@@ -46,8 +49,10 @@ import { SpeedTelemetryCard } from './components/SpeedTelemetryCard';
 import { SuperuserCatalogTab } from './components/SuperuserCatalogTab';
 import { ShareLinkModal } from './components/ShareLinkModal';
 import { PublicShareKioskPage } from './components/PublicShareKioskPage';
+import { WebMqttSessionStateClient } from './mqttClient';
 
 const TOKEN_STORAGE_KEY = 'tracking_web_token';
+const USER_WIDGET_MINIMIZED_KEY = 'tracking_web_user_widget_minimized';
 
 function getShareTokenFromUrl(): string | null {
   const match = window.location.pathname.match(/^\/share\/([^/]+)/);
@@ -160,11 +165,214 @@ function PortalApp() {
     DEFAULT_SPEED_WINDOW_SECONDS,
   );
   const [wsConnected, setWsConnected] = useState(false);
+  const [mqttConnected, setMqttConnected] = useState(false);
   const [followLive, setFollowLive] = useState(true);
   const [isLiveMode, setIsLiveMode] = useState(false);
+  const [locallyStoppedSessionIds, setLocallyStoppedSessionIds] = useState<
+    Record<string, boolean>
+  >({});
+  const [userWidgetMinimized, setUserWidgetMinimized] = useState<boolean>(
+    () => localStorage.getItem(USER_WIDGET_MINIMIZED_KEY) === 'true',
+  );
   const [liveClockMs, setLiveClockMs] = useState(() => Date.now());
   const socketCtrlRef = useRef<SessionSocketController | null>(null);
+  const mqttClientRef = useRef<WebMqttSessionStateClient>(
+    new WebMqttSessionStateClient(),
+  );
+  const selectedIdRef = useRef<string | null>(null);
+  const locallyStoppedRef = useRef<Record<string, boolean>>({});
+  const sessionsRef = useRef<TrackingSession[]>([]);
+  selectedIdRef.current = selectedId;
+  locallyStoppedRef.current = locallyStoppedSessionIds;
+  sessionsRef.current = sessions;
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const toggleUserWidgetMinimized = useCallback(() => {
+    setUserWidgetMinimized((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(USER_WIDGET_MINIMIZED_KEY, next ? 'true' : 'false');
+      } catch {
+        // ignore storage error
+      }
+      return next;
+    });
+  }, []);
+
+  // Connect to Mosquitto over WebSocket (/mqtt) and handle QoS 0 `session/<id>/state` broadcasts
+  useEffect(() => {
+    if (!user || !token) {
+      mqttClientRef.current.disconnect();
+      setMqttConnected(false);
+      return;
+    }
+
+    mqttClientRef.current.connect({
+      url: buildDeviceWsUrl(),
+      userId: user.id,
+      authToken: token,
+      onStatusChange: setMqttConnected,
+      onSessionState: (msg: SessionStateMqttMessage) => {
+        const known = sessionsRef.current.find((s) => s.id === msg.sessionId);
+        const label = known?.locationName ?? msg.sessionId;
+
+        if (msg.status === 'active') {
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === msg.sessionId
+                ? {
+                    ...s,
+                    status: 'active',
+                    startedAt: msg.timestamp || s.startedAt,
+                    updatedAt: msg.timestamp || new Date().toISOString(),
+                  }
+                : s,
+            ),
+          );
+          setDetail((prev) =>
+            prev && prev.session.id === msg.sessionId
+              ? {
+                  ...prev,
+                  session: {
+                    ...prev.session,
+                    status: 'active',
+                    startedAt: msg.timestamp || prev.session.startedAt,
+                    updatedAt: msg.timestamp || new Date().toISOString(),
+                  },
+                }
+              : prev,
+          );
+          if (
+            selectedIdRef.current === msg.sessionId &&
+            !locallyStoppedRef.current[msg.sessionId]
+          ) {
+            setIsLiveMode(true);
+            setSliderValue(1000);
+            socketCtrlRef.current?.subscribeLive(msg.sessionId);
+          }
+          const byLabel =
+            msg.startedByName && msg.startedByName !== 'auto'
+              ? msg.startedByName
+              : 'scheduled auto-start';
+          setStatusMessage(`MQTT: "${label}" is now active (started by ${byLabel}).`);
+          return;
+        }
+
+        if (msg.status === 'complete') {
+          const endTs = msg.timestamp || new Date().toISOString();
+          setLocallyStoppedSessionIds((prev) => {
+            if (!prev[msg.sessionId]) return prev;
+            const copy = { ...prev };
+            delete copy[msg.sessionId];
+            return copy;
+          });
+          setSessions((prev) =>
+            prev.map((s) =>
+              s.id === msg.sessionId
+                ? { ...s, status: 'completed', endedAt: endTs, updatedAt: endTs }
+                : s,
+            ),
+          );
+          setDetail((prev) =>
+            prev && prev.session.id === msg.sessionId
+              ? {
+                  ...prev,
+                  session: {
+                    ...prev.session,
+                    status: 'completed',
+                    endedAt: endTs,
+                    updatedAt: endTs,
+                  },
+                }
+              : prev,
+          );
+          if (selectedIdRef.current === msg.sessionId) {
+            setIsLiveMode(false);
+            socketCtrlRef.current?.unsubscribeLive(msg.sessionId);
+          }
+          const byLabel =
+            msg.endedByName && msg.endedByName !== 'auto'
+              ? msg.endedByName
+              : 'scheduled auto-end';
+          setStatusMessage(`MQTT: "${label}" completed (${byLabel}).`);
+        }
+      },
+    });
+
+    return () => {
+      mqttClientRef.current.disconnect();
+    };
+  }, [user?.id, token]);
+
+  // Subscribe to `session/<sessionId>/state` (QoS 0) for all sessions occurring today
+  useEffect(() => {
+    if (!user) {
+      mqttClientRef.current.syncSessionStateSubscriptions([]);
+      return;
+    }
+    const todayIds = sessions
+      .filter((s) => isSessionScheduledForToday(s))
+      .map((s) => s.id);
+    mqttClientRef.current.syncSessionStateSubscriptions(todayIds);
+  }, [sessions, user, mqttConnected]);
+
+  const handleStopTrackingLocally = useCallback((sessionId: string) => {
+    setLocallyStoppedSessionIds((prev) => ({ ...prev, [sessionId]: true }));
+    setIsLiveMode(false);
+    setFollowLive(false);
+    socketCtrlRef.current?.unsubscribeLive(sessionId);
+    setStatusMessage(
+      'Stopped tracking updates locally for this event. Click Resume to continue until the event ends.',
+    );
+  }, []);
+
+  const handleResumeTrackingLocally = useCallback((session: TrackingSession) => {
+    if (isSessionEnded(session.status)) return;
+    setLocallyStoppedSessionIds((prev) => {
+      if (!prev[session.id]) return prev;
+      const copy = { ...prev };
+      delete copy[session.id];
+      return copy;
+    });
+    setFollowLive(true);
+    setIsLiveMode(true);
+    setSliderValue(1000);
+    socketCtrlRef.current?.subscribeLive(session.id);
+    setStatusMessage(`Resumed live tracking for "${session.locationName}".`);
+  }, []);
+
+  const handleEndEvent = useCallback(
+    async (sessionId: string) => {
+      if (!token) return;
+      try {
+        const res = await webApi.stopSession(token, sessionId);
+        setLocallyStoppedSessionIds((prev) => {
+          if (!prev[sessionId]) return prev;
+          const copy = { ...prev };
+          delete copy[sessionId];
+          return copy;
+        });
+        setSessions((prev) =>
+          prev.map((s) => (s.id === res.session.id ? res.session : s)),
+        );
+        setDetail((prev) =>
+          prev && prev.session.id === res.session.id
+            ? { ...prev, session: res.session }
+            : prev,
+        );
+        setIsLiveMode(false);
+        socketCtrlRef.current?.unsubscribeLive(sessionId);
+        setStatusMessage(
+          `Ended event "${res.session.locationName}" and notified all participants.`,
+        );
+      } catch (err) {
+        setStatusMessage(
+          err instanceof Error ? err.message : 'Unable to end event',
+        );
+      }
+    },
+    [token],
+  );
 
   // Timeline slider state (0..1000 normalized range mapped to session timestamps)
   const [sliderValue, setSliderValue] = useState(1000);
@@ -1143,6 +1351,12 @@ function PortalApp() {
         <div className="topbar-right">
           <span className={wsConnected ? 'badge live' : 'badge'}>
             {wsConnected ? '● WS LIVE' : '○ WS IDLE'}
+          </span>
+          <span
+            className={mqttConnected ? 'badge live' : 'badge'}
+            title="MQTT WebSocket session state subscription status"
+          >
+            {mqttConnected ? '● MQTT' : '○ MQTT'}
           </span>
           <button
             type="button"
@@ -2445,16 +2659,41 @@ function PortalApp() {
                 </div>
 
                 <div className="header-actions">
-                  {detail.session.status === 'active' && (
-                    <label className="follow-toggle">
-                      <input
-                        type="checkbox"
-                        checked={followLive}
-                        onChange={(e) => setFollowLive(e.target.checked)}
-                      />
-                      Follow Live
-                    </label>
-                  )}
+                  {detail.session.status === 'active' &&
+                    !locallyStoppedSessionIds[detail.session.id] && (
+                      <label className="follow-toggle">
+                        <input
+                          type="checkbox"
+                          checked={followLive}
+                          onChange={(e) => setFollowLive(e.target.checked)}
+                        />
+                        Follow Live
+                      </label>
+                    )}
+
+                  {detail.session.status === 'active' &&
+                    (locallyStoppedSessionIds[detail.session.id] ? (
+                      <>
+                        <span className="pill upcoming">⏸ Stopped Locally</span>
+                        <button
+                          type="button"
+                          className="btn-primary"
+                          title="Resume live tracking updates until this event completes"
+                          onClick={() => handleResumeTrackingLocally(detail.session)}
+                        >
+                          ▶ Resume
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn-warn"
+                        title="Stop tracking locally without ending the event for other participants"
+                        onClick={() => handleStopTrackingLocally(detail.session.id)}
+                      >
+                        Stop
+                      </button>
+                    ))}
 
                   {detail.session.status === 'scheduled' &&
                     (detail.session.ownerUserId === user.id ||
@@ -2478,17 +2717,10 @@ function PortalApp() {
                       <button
                         type="button"
                         className="btn-danger"
-                        onClick={() =>
-                          void webApi
-                            .stopSession(token, detail.session.id)
-                            .then((res) =>
-                              setDetail((p) =>
-                                p ? { ...p, session: res.session } : p,
-                              ),
-                            )
-                        }
+                        title="Mark this event complete and notify all subscribed clients"
+                        onClick={() => void handleEndEvent(detail.session.id)}
                       >
-                        Stop Session
+                        End Event
                       </button>
                     )}
 
@@ -2914,6 +3146,8 @@ function PortalApp() {
                           color={
                             trackColorMap[selectedTrack.userId] ?? TRACK_COLORS[0]
                           }
+                          minimized={userWidgetMinimized}
+                          onToggleMinimized={toggleUserWidgetMinimized}
                         />
                       </>
                     );

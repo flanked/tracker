@@ -1,0 +1,270 @@
+import {
+  computeRetryBackoffMs,
+  decodeMqtt311ControlPackets,
+  encodeMqtt311Connect,
+  encodeMqtt311Disconnect,
+  encodeMqtt311PingReq,
+  encodeMqtt311Subscribe,
+  encodeMqtt311Unsubscribe,
+  MQTT_RETRY_INITIAL_MS,
+  MQTT_RETRY_MAX_MS,
+  parseSessionStateMqttMessage,
+  parseSessionStateTopic,
+  sessionStateTopic,
+  type SessionStateMqttMessage,
+} from '@tracking/shared';
+
+/**
+ * Browser MQTT 3.1.1 over WebSocket client (`/mqtt`) for subscribing to
+ * QoS 0 `session/<sessionId>/state` lifecycle updates for current-day sessions.
+ */
+export class WebMqttSessionStateClient {
+  private ws: WebSocket | null = null;
+  private connected = false;
+  private connecting = false;
+  private stopped = true;
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+  private keepAliveTimer: number | null = null;
+  private nextPacketId = 1;
+
+  private currentUrl = '';
+  private currentUserId = '';
+  private currentToken = '';
+  private desiredSessionIds = new Set<string>();
+  private activeSubscribedSessionIds = new Set<string>();
+  private onStatusChange?: (connected: boolean) => void;
+  private onSessionState?: (msg: SessionStateMqttMessage) => void;
+
+  get isConnected(): boolean {
+    return this.connected && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+  }
+
+  connect(opts: {
+    url: string;
+    userId: string;
+    authToken: string;
+    onStatusChange?: (connected: boolean) => void;
+    onSessionState?: (msg: SessionStateMqttMessage) => void;
+  }): void {
+    this.disconnect();
+    this.stopped = false;
+    this.reconnectAttempt = 0;
+    this.currentUrl = opts.url;
+    this.currentUserId = opts.userId;
+    this.currentToken = opts.authToken;
+    this.onStatusChange = opts.onStatusChange;
+    this.onSessionState = opts.onSessionState;
+    this.openSocket();
+  }
+
+  disconnect(): void {
+    this.stopped = true;
+    this.connected = false;
+    this.connecting = false;
+    this.activeSubscribedSessionIds.clear();
+    if (this.keepAliveTimer !== null) {
+      window.clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        if (this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(encodeMqtt311Disconnect());
+        }
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.onStatusChange?.(false);
+  }
+
+  syncSessionStateSubscriptions(sessionIds: string[]): void {
+    const nextDesired = new Set(
+      sessionIds.map((id) => id.trim()).filter(Boolean),
+    );
+    const toSubscribe: string[] = [];
+    const toUnsubscribe: string[] = [];
+
+    for (const id of nextDesired) {
+      if (!this.activeSubscribedSessionIds.has(id)) {
+        toSubscribe.push(id);
+      }
+    }
+    for (const id of this.activeSubscribedSessionIds) {
+      if (!nextDesired.has(id)) {
+        toUnsubscribe.push(id);
+      }
+    }
+
+    this.desiredSessionIds = nextDesired;
+    if (!this.isConnected || !this.ws) return;
+
+    if (toSubscribe.length > 0) {
+      try {
+        this.ws.send(
+          encodeMqtt311Subscribe({
+            packetId: this.allocatePacketId(),
+            topics: toSubscribe.map((id) => ({
+              topic: sessionStateTopic(id),
+              qos: 0,
+            })),
+          }),
+        );
+        for (const id of toSubscribe) {
+          this.activeSubscribedSessionIds.add(id);
+        }
+      } catch {
+        // will retry on reconnect
+      }
+    }
+
+    if (toUnsubscribe.length > 0) {
+      try {
+        this.ws.send(
+          encodeMqtt311Unsubscribe({
+            packetId: this.allocatePacketId(),
+            topics: toUnsubscribe.map((id) => sessionStateTopic(id)),
+          }),
+        );
+        for (const id of toUnsubscribe) {
+          this.activeSubscribedSessionIds.delete(id);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private allocatePacketId(): number {
+    const pid = this.nextPacketId;
+    this.nextPacketId = pid >= 65535 ? 1 : pid + 1;
+    return pid;
+  }
+
+  private flushSessionSubscriptions(): void {
+    this.activeSubscribedSessionIds.clear();
+    if (!this.isConnected || !this.ws || this.desiredSessionIds.size === 0) return;
+    const ids = Array.from(this.desiredSessionIds);
+    try {
+      this.ws.send(
+        encodeMqtt311Subscribe({
+          packetId: this.allocatePacketId(),
+          topics: ids.map((id) => ({
+            topic: sessionStateTopic(id),
+            qos: 0,
+          })),
+        }),
+      );
+      for (const id of ids) {
+        this.activeSubscribedSessionIds.add(id);
+      }
+    } catch {
+      // retry on reconnect
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.stopped || this.reconnectTimer !== null) return;
+    this.reconnectAttempt += 1;
+    const delayMs = computeRetryBackoffMs(
+      this.reconnectAttempt,
+      MQTT_RETRY_INITIAL_MS,
+      MQTT_RETRY_MAX_MS,
+    );
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.openSocket();
+    }, delayMs);
+  }
+
+  private openSocket(): void {
+    if (this.stopped || !this.currentUrl || !this.currentUserId || this.connecting) return;
+    this.connecting = true;
+    try {
+      const sock = new WebSocket(this.currentUrl, ['mqtt']);
+      sock.binaryType = 'arraybuffer';
+      this.ws = sock;
+
+      sock.onopen = () => {
+        sock.send(
+          encodeMqtt311Connect({
+            clientId: `web-${this.currentUserId}-${Date.now() % 100000}`,
+            username: this.currentUserId,
+            password: this.currentToken,
+            keepAliveSeconds: 30,
+            cleanSession: true,
+          }),
+        );
+      };
+
+      sock.onmessage = (ev) => {
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        const decoded = decodeMqtt311ControlPackets(new Uint8Array(ev.data));
+        if (decoded.connAckCode !== null) {
+          this.connecting = false;
+          if (decoded.connAckCode === 0x00) {
+            this.connected = true;
+            this.reconnectAttempt = 0;
+            this.onStatusChange?.(true);
+            this.startKeepAlive();
+            this.flushSessionSubscriptions();
+          } else {
+            sock.close();
+            return;
+          }
+        }
+
+        for (const pub of decoded.publishes) {
+          const sid = parseSessionStateTopic(pub.topic);
+          if (!sid) continue;
+          const parsed = parseSessionStateMqttMessage(pub.payloadText, sid);
+          if (parsed) {
+            this.onSessionState?.(parsed);
+          }
+        }
+      };
+
+      const handleDrop = () => {
+        const wasConnected = this.connected;
+        this.connected = false;
+        this.connecting = false;
+        this.activeSubscribedSessionIds.clear();
+        if (this.keepAliveTimer !== null) {
+          window.clearInterval(this.keepAliveTimer);
+          this.keepAliveTimer = null;
+        }
+        if (this.ws === sock) {
+          this.ws = null;
+        }
+        if (wasConnected) {
+          this.onStatusChange?.(false);
+        }
+        this.scheduleReconnect();
+      };
+
+      sock.onerror = handleDrop;
+      sock.onclose = handleDrop;
+    } catch {
+      this.connecting = false;
+      this.scheduleReconnect();
+    }
+  }
+
+  private startKeepAlive(): void {
+    if (this.keepAliveTimer !== null) {
+      window.clearInterval(this.keepAliveTimer);
+    }
+    this.keepAliveTimer = window.setInterval(() => {
+      if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+        this.ws.send(encodeMqtt311PingReq());
+      }
+    }, 20_000);
+  }
+}
