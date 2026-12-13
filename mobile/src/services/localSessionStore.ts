@@ -8,7 +8,10 @@ import {
   type UserProfile,
 } from '@tracking/shared';
 
+import type { EndpointConfig } from '../config/env';
+
 const AUTH_KEY = 'tracking.auth.v1';
+const ENDPOINT_CONFIG_KEY = 'tracking.endpoint_config.v1';
 const LOCAL_SESSIONS_KEY = 'tracking.local_sessions.v1';
 const LOCAL_SYNC_META_KEY = 'tracking.local_sync_meta.v1';
 const LOCAL_SAMPLES_PREFIX = 'tracking.local_samples.v1.';
@@ -51,6 +54,33 @@ export async function saveStoredAuth(state: StoredAuthState | null): Promise<voi
     return;
   }
   await AsyncStorage.setItem(AUTH_KEY, JSON.stringify(state));
+}
+
+export async function loadStoredEndpointConfig(): Promise<EndpointConfig | null> {
+  const raw = await AsyncStorage.getItem(ENDPOINT_CONFIG_KEY);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<EndpointConfig>;
+    if (!parsed.apiBaseUrl || !parsed.wsUrl) return null;
+    return {
+      apiBaseUrl: String(parsed.apiBaseUrl),
+      wsUrl: String(parsed.wsUrl),
+      mqttWsUrl: typeof parsed.mqttWsUrl === 'string' ? parsed.mqttWsUrl : '',
+      apiKey: typeof parsed.apiKey === 'string' ? parsed.apiKey : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveStoredEndpointConfig(
+  config: EndpointConfig | null,
+): Promise<void> {
+  if (!config) {
+    await AsyncStorage.removeItem(ENDPOINT_CONFIG_KEY);
+    return;
+  }
+  await AsyncStorage.setItem(ENDPOINT_CONFIG_KEY, JSON.stringify(config));
 }
 
 export async function loadLocalSessions(): Promise<TrackingSession[]> {

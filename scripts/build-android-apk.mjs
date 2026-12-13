@@ -77,6 +77,7 @@ function parseArgs(argv) {
   const opts = {
     variant: 'release',
     useLan: false,
+    production: false,
     apiUrl: null,
     wsUrl: null,
     autologin: null, // boolean | null (null = false for release, env default for debug)
@@ -91,6 +92,7 @@ function parseArgs(argv) {
     if (arg === '--debug') opts.variant = 'debug';
     else if (arg === '--release') opts.variant = 'release';
     else if (arg === '--lan') opts.useLan = true;
+    else if (arg === '--production') opts.production = true;
     else if (arg === '--autologin') opts.autologin = true;
     else if (arg === '--no-autologin') opts.autologin = false;
     else if (arg === '--install') opts.install = true;
@@ -157,6 +159,7 @@ Options:
   --release              Build standalone release APK with embedded JS bundle (default)
   --debug                Build debug APK (requires Metro bundler)
   --lan                  Auto-detect this computer's LAN IPv4 address for API/WS URLs
+  --production           Lock APK to production backend (hides custom local IP input)
   --api-url <url>        Explicit backend API URL (e.g. http://192.168.1.25:8080)
   --ws-url <url>         Explicit WebSocket URL (auto-derived from --api-url if omitted)
   --autologin            Bake dev test-user auto-login into the APK
@@ -222,12 +225,24 @@ Options:
     TEST_USER_PASSWORD: fileEnv.TEST_USER_PASSWORD || 'test@123',
   };
 
+  const isProductionBuild =
+    opts.production ||
+    String(process.env.PRODUCTION_MODE || '').toLowerCase() === 'true';
+
+  const mqttWsPort = fileEnv.MQTT_WS_PORT || process.env.MQTT_WS_PORT || '9003';
+  const hostMatch = /^https?:\/\/([^/:]+)/i.exec(apiBaseUrl);
+  const derivedMqttWsUrl = apiBaseUrl.startsWith('https://')
+    ? `${apiBaseUrl.replace(/^https:\/\//i, 'wss://')}/mqtt`
+    : `ws://${hostMatch?.[1] || 'localhost'}:${mqttWsPort}/mqtt`;
+
   console.log('============================================================');
   console.log(' Tracking Android APK Builder');
   console.log('============================================================');
   console.log(` Variant      : ${opts.variant}`);
+  console.log(` Production   : ${isProductionBuild ? 'yes (locked backend)' : 'no (custom backend IP enabled)'}`);
   console.log(` API URL      : ${apiBaseUrl}`);
   console.log(` WS URL       : ${wsUrl}`);
+  console.log(` MQTT WS URL  : ${derivedMqttWsUrl}`);
   console.log(` Auto-Login   : ${autoLoginEnabled ? 'enabled' : 'disabled'}`);
   console.log(` JAVA_HOME    : ${javaHome || '(system default)'}`);
   console.log(` ANDROID_HOME : ${androidHome}`);
@@ -243,7 +258,9 @@ Options:
   const generatedEnv = {
     apiBaseUrl,
     wsUrl,
+    mqttWsUrl: derivedMqttWsUrl,
     apiKey: buildEnv.EXPO_PUBLIC_API_KEY,
+    productionMode: isProductionBuild,
     devAutoLogin: autoLoginEnabled,
     testUserEmail: autoLoginEnabled ? buildEnv.TEST_USER_EMAIL : '',
     testUserPassword: autoLoginEnabled ? buildEnv.TEST_USER_PASSWORD : '',

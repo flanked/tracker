@@ -44,8 +44,10 @@ import {
   type UserProfile,
 } from '@tracking/shared';
 import {
+  buildEndpointConfigFromHost,
   DEFAULT_ENDPOINT_CONFIG,
   DEV_AUTO_LOGIN_CONFIG,
+  IS_PRODUCTION_BUILD,
   type EndpointConfig,
 } from './src/config/env';
 import {
@@ -74,10 +76,12 @@ import {
   loadLocalSamples,
   loadLocalSessions,
   loadStoredAuth,
+  loadStoredEndpointConfig,
   promoteLocalSessionToRemote,
   removeLocalSession,
   saveLocalSession,
   saveStoredAuth,
+  saveStoredEndpointConfig,
   updateLocalSyncMeta,
 } from './src/services/localSessionStore';
 import {
@@ -1169,12 +1173,49 @@ export default function App() {
     return () => clearInterval(timer);
   }, [user]);
 
-  // Restore remembered token on startup, or auto-login test user in dev when login=true (without Remember Me)
+  const applyAndPersistConfig = useCallback(
+    (next: EndpointConfig) => {
+      setConfig(next);
+      clientRef.current.updateConfig(next);
+      if (!IS_PRODUCTION_BUILD) {
+        void saveStoredEndpointConfig(next);
+      }
+      if (authTokenRef.current) {
+        connectBackend(next, authTokenRef.current);
+      }
+    },
+    [connectBackend],
+  );
+
+  const resetPersistedConfig = useCallback(() => {
+    const fallback = { ...DEFAULT_ENDPOINT_CONFIG };
+    setConfig(fallback);
+    clientRef.current.updateConfig(fallback);
+    if (!IS_PRODUCTION_BUILD) {
+      void saveStoredEndpointConfig(null);
+    }
+    if (authTokenRef.current) {
+      connectBackend(fallback, authTokenRef.current);
+    }
+  }, [connectBackend]);
+
+  // Restore saved backend endpoint (non-prod) and remembered token on startup,
+  // or auto-login test user in dev when login=true (without Remember Me)
   useEffect(() => {
     if (authBootstrappedRef.current) return;
     authBootstrappedRef.current = true;
 
     void (async () => {
+      let activeConfig = DEFAULT_ENDPOINT_CONFIG;
+      if (!IS_PRODUCTION_BUILD) {
+        const savedEndpoint = await loadStoredEndpointConfig();
+        if (savedEndpoint) {
+          activeConfig = savedEndpoint;
+          setConfig(savedEndpoint);
+          clientRef.current.updateConfig(savedEndpoint);
+        }
+      }
+
       const stored = await loadStoredAuth();
       if (stored) {
         clientRef.current.setAuthToken(stored.token);
@@ -1183,7 +1224,7 @@ export default function App() {
           authTokenRef.current = stored.token;
           setRememberedSession(true);
           setUser(verifiedUser);
-          connectBackend(config, stored.token);
+          connectBackend(activeConfig, stored.token);
           await syncPendingRef.current();
           await Promise.all([refreshSessions(), refreshSocial()]);
           return;
@@ -1210,7 +1251,7 @@ export default function App() {
           clientRef.current.setAuthToken(res.token);
           setRememberedSession(false);
           setUser(res.user);
-          connectBackend(config, res.token);
+          connectBackend(activeConfig, res.token);
           await syncPendingRef.current();
           await Promise.all([refreshSessions(), refreshSocial()]);
         } catch (err) {
@@ -1768,13 +1809,14 @@ export default function App() {
             </View>
             <SettingsPanel
               user={null}
+              allowCustomBackend={!IS_PRODUCTION_BUILD}
               config={config}
               wsConnected={wsConnected}
               healthStatus={healthStatus}
               onApplyConfig={(next) => {
-                setConfig(next);
-                clientRef.current.updateConfig(next);
+                applyAndPersistConfig(next);
               }}
+              onResetConfig={resetPersistedConfig}
               onTestHealth={() =>
                 void clientRef.current
                   .checkHealth()
@@ -1799,6 +1841,17 @@ export default function App() {
             pendingInviteToken={pendingInviteToken}
             error={authError}
             busy={authBusy}
+            allowCustomBackend={!IS_PRODUCTION_BUILD}
+            currentApiBaseUrl={config.apiBaseUrl}
+            onSaveBackendHost={(rawHost) => {
+              const next = buildEndpointConfigFromHost(
+                rawHost,
+                '8080',
+                config.apiKey,
+              );
+              applyAndPersistConfig(next);
+              setAuthError(null);
+            }}
             onLogin={(e, p, rem) => void handleLogin(e, p, rem)}
             onRegister={(input, rem) => void handleRegister(input, rem)}
             onConfigureBackend={() => setShowServerSetupOnAuth(true)}
@@ -2099,15 +2152,14 @@ export default function App() {
             <SettingsPanel
               user={user}
               rememberedSession={rememberedSession}
+              allowCustomBackend={!IS_PRODUCTION_BUILD}
               deviceResolutionNote={deviceResolutionNote}
               rateResolutionNote={rateResolutionNote}
               config={config}
               wsConnected={wsConnected}
               healthStatus={healthStatus}
-              onApplyConfig={(next) => {
-                setConfig(next);
-                connectBackend(next, authTokenRef.current);
-              }}
+              onApplyConfig={applyAndPersistConfig}
+              onResetConfig={resetPersistedConfig}
               onTestHealth={() =>
                 void clientRef.current
                   .checkHealth()

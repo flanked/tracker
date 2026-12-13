@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ScrollView,
   StyleSheet,
@@ -16,11 +16,15 @@ import {
   type RegisterRequest,
   type UserGender,
 } from '@tracking/shared';
+import { extractBackendHostDisplay } from '../config/env';
 
 interface LoginPanelProps {
   pendingInviteToken: string | null;
   error: string | null;
   busy: boolean;
+  allowCustomBackend: boolean;
+  currentApiBaseUrl: string;
+  onSaveBackendHost: (rawHostOrUrl: string) => void;
   onLogin: (email: string, password: string, rememberMe: boolean) => void;
   onRegister: (input: RegisterRequest, rememberMe: boolean) => void;
   onConfigureBackend: () => void;
@@ -30,6 +34,9 @@ export function LoginPanel({
   pendingInviteToken,
   error,
   busy,
+  allowCustomBackend,
+  currentApiBaseUrl,
+  onSaveBackendHost,
   onLogin,
   onRegister,
   onConfigureBackend,
@@ -43,6 +50,16 @@ export function LoginPanel({
   const [dateOfBirth, setDateOfBirth] = useState('');
   const [rememberMe, setRememberMe] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [backendIpInput, setBackendIpInput] = useState(() =>
+    extractBackendHostDisplay(currentApiBaseUrl),
+  );
+  const [backendSavedNotice, setBackendSavedNotice] = useState<string | null>(
+    null,
+  );
+
+  useEffect(() => {
+    setBackendIpInput(extractBackendHostDisplay(currentApiBaseUrl));
+  }, [currentApiBaseUrl]);
 
   const handleSubmit = () => {
     setLocalError(null);
@@ -218,9 +235,49 @@ export function LoginPanel({
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.linkBtn} onPress={onConfigureBackend}>
-          <Text style={styles.linkText}>Configure Server URL (LAN / Cloud)</Text>
-        </TouchableOpacity>
+        {allowCustomBackend && (
+          <View style={styles.backendBox}>
+            <Text style={styles.backendTitle}>
+              Backend Service IP (Local / Non-Production)
+            </Text>
+            <Text style={styles.backendSub}>
+              Saved on this device for future launches. Active: {currentApiBaseUrl}
+            </Text>
+            <View style={styles.backendRow}>
+              <TextInput
+                style={[styles.input, { flex: 1 }]}
+                placeholder="e.g. 192.168.1.50 or 192.168.1.50:8080"
+                placeholderTextColor="#64748b"
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                value={backendIpInput}
+                onChangeText={(txt) => {
+                  setBackendIpInput(txt);
+                  setBackendSavedNotice(null);
+                }}
+              />
+              <TouchableOpacity
+                style={styles.saveIpBtn}
+                onPress={() => {
+                  if (!backendIpInput.trim()) return;
+                  onSaveBackendHost(backendIpInput.trim());
+                  setBackendSavedNotice('Backend IP saved on device.');
+                }}
+              >
+                <Text style={styles.saveIpText}>Save IP</Text>
+              </TouchableOpacity>
+            </View>
+            {backendSavedNotice && (
+              <Text style={styles.backendSavedText}>{backendSavedNotice}</Text>
+            )}
+            <TouchableOpacity style={styles.linkBtn} onPress={onConfigureBackend}>
+              <Text style={styles.linkText}>
+                Advanced Server URLs &amp; Connection Test
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
       </View>
     </ScrollView>
   );
@@ -306,4 +363,26 @@ const styles = StyleSheet.create({
   primaryText: { color: '#ffffff', fontWeight: '800', fontSize: 15 },
   linkBtn: { alignItems: 'center', paddingVertical: 6 },
   linkText: { color: '#38bdf8', fontSize: 12, fontWeight: '600' },
+  backendBox: {
+    marginTop: 8,
+    padding: 12,
+    borderRadius: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.9)',
+    borderWidth: 1,
+    borderColor: '#334155',
+    gap: 6,
+  },
+  backendTitle: { color: '#e2e8f0', fontSize: 12, fontWeight: '700' },
+  backendSub: { color: '#94a3b8', fontSize: 11 },
+  backendRow: { flexDirection: 'row', gap: 8, alignItems: 'center' },
+  saveIpBtn: {
+    backgroundColor: '#0284c7',
+    borderRadius: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  saveIpText: { color: '#ffffff', fontWeight: '700', fontSize: 13 },
+  backendSavedText: { color: '#34d399', fontSize: 11, fontWeight: '600' },
 });

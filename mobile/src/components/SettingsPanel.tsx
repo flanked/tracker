@@ -20,17 +20,23 @@ import {
   type UserGender,
   type UserProfile,
 } from '@tracking/shared';
-import type { EndpointConfig } from '../config/env';
+import {
+  buildEndpointConfigFromHost,
+  extractBackendHostDisplay,
+  type EndpointConfig,
+} from '../config/env';
 
 interface SettingsPanelProps {
   user: UserProfile | null;
   rememberedSession?: boolean;
+  allowCustomBackend?: boolean;
   deviceResolutionNote?: string;
   rateResolutionNote?: string;
   config: EndpointConfig;
   wsConnected: boolean;
   healthStatus: string;
   onApplyConfig: (next: EndpointConfig) => void;
+  onResetConfig?: () => void;
   onTestHealth: () => void;
   onUpdateProfile?: (input: UpdateProfileRequest) => Promise<void>;
   onLogout: () => void;
@@ -39,19 +45,34 @@ interface SettingsPanelProps {
 export function SettingsPanel({
   user,
   rememberedSession = false,
+  allowCustomBackend = true,
   deviceResolutionNote,
   rateResolutionNote,
   config,
   wsConnected,
   healthStatus,
   onApplyConfig,
+  onResetConfig,
   onTestHealth,
   onUpdateProfile,
   onLogout,
 }: SettingsPanelProps) {
+  const [backendHost, setBackendHost] = useState(() =>
+    extractBackendHostDisplay(config.apiBaseUrl),
+  );
   const [apiBaseUrl, setApiBaseUrl] = useState(config.apiBaseUrl);
   const [wsUrl, setWsUrl] = useState(config.wsUrl);
+  const [mqttWsUrl, setMqttWsUrl] = useState(config.mqttWsUrl ?? '');
   const [apiKey, setApiKey] = useState(config.apiKey);
+  const [endpointSavedMsg, setEndpointSavedMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    setBackendHost(extractBackendHostDisplay(config.apiBaseUrl));
+    setApiBaseUrl(config.apiBaseUrl);
+    setWsUrl(config.wsUrl);
+    setMqttWsUrl(config.mqttWsUrl ?? '');
+    setApiKey(config.apiKey);
+  }, [config]);
 
   const [firstName, setFirstName] = useState(user?.firstName ?? '');
   const [lastName, setLastName] = useState(user?.lastName ?? '');
@@ -265,64 +286,144 @@ export function SettingsPanel({
       )}
 
       <View style={styles.card}>
-        <Text style={styles.title}>Backend Container Endpoint</Text>
-        <Text style={styles.helper}>
-          Use your host LAN IP (e.g. http://192.168.1.50:8080) when testing on a
-          private network, or your HTTPS/WSS domain in the public cloud.
-        </Text>
+        <Text style={styles.title}>Backend Service Connection</Text>
+        {allowCustomBackend ? (
+          <>
+            <Text style={styles.helper}>
+              Outside of production, enter your backend host IP (e.g. 192.168.1.50)
+              to reach a local server. This setting is saved on your device and
+              remembered on future launches.
+            </Text>
 
-        <Text style={styles.label}>REST API Base URL</Text>
-        <TextInput
-          style={styles.input}
-          value={apiBaseUrl}
-          onChangeText={setApiBaseUrl}
-          autoCapitalize="none"
-          autoCorrect={false}
-          placeholder="http://192.168.1.50:8080"
-          placeholderTextColor="#64748b"
-        />
+            <Text style={styles.label}>Quick Backend IP Address / Host</Text>
+            <View style={styles.nameRow}>
+              <TextInput
+                style={[styles.input, { flex: 1 }]}
+                value={backendHost}
+                onChangeText={(txt) => {
+                  setBackendHost(txt);
+                  setEndpointSavedMsg(null);
+                  const derived = buildEndpointConfigFromHost(txt, '8080', apiKey);
+                  setApiBaseUrl(derived.apiBaseUrl);
+                  setWsUrl(derived.wsUrl);
+                  setMqttWsUrl(derived.mqttWsUrl ?? '');
+                }}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="url"
+                placeholder="192.168.1.50"
+                placeholderTextColor="#64748b"
+              />
+            </View>
 
-        <Text style={styles.label}>WebSocket URL</Text>
-        <TextInput
-          style={styles.input}
-          value={wsUrl}
-          onChangeText={setWsUrl}
-          autoCapitalize="none"
-          autoCorrect={false}
-          placeholder="ws://192.168.1.50:8080/ws"
-          placeholderTextColor="#64748b"
-        />
+            <Text style={styles.label}>REST API Base URL</Text>
+            <TextInput
+              style={styles.input}
+              value={apiBaseUrl}
+              onChangeText={(txt) => {
+                setApiBaseUrl(txt);
+                setEndpointSavedMsg(null);
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="http://192.168.1.50:8080"
+              placeholderTextColor="#64748b"
+            />
 
-        <Text style={styles.label}>API Key (optional)</Text>
-        <TextInput
-          style={styles.input}
-          value={apiKey}
-          onChangeText={setApiKey}
-          autoCapitalize="none"
-          autoCorrect={false}
-          secureTextEntry
-          placeholder="Leave blank if using account login"
-          placeholderTextColor="#64748b"
-        />
+            <Text style={styles.label}>WebSocket URL</Text>
+            <TextInput
+              style={styles.input}
+              value={wsUrl}
+              onChangeText={(txt) => {
+                setWsUrl(txt);
+                setEndpointSavedMsg(null);
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="ws://192.168.1.50:8080/ws"
+              placeholderTextColor="#64748b"
+            />
 
-        <View style={styles.buttonRow}>
-          <TouchableOpacity
-            style={styles.primaryBtn}
-            onPress={() =>
-              onApplyConfig({
-                apiBaseUrl: apiBaseUrl.trim().replace(/\/+$/, ''),
-                wsUrl: wsUrl.trim(),
-                apiKey: apiKey.trim(),
-              })
-            }
-          >
-            <Text style={styles.btnText}>Save &amp; Reconnect</Text>
-          </TouchableOpacity>
+            <Text style={styles.label}>MQTT WebSocket URL (optional)</Text>
+            <TextInput
+              style={styles.input}
+              value={mqttWsUrl}
+              onChangeText={(txt) => {
+                setMqttWsUrl(txt);
+                setEndpointSavedMsg(null);
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              placeholder="ws://192.168.1.50:9003/mqtt"
+              placeholderTextColor="#64748b"
+            />
 
-          <TouchableOpacity style={styles.secondaryBtn} onPress={onTestHealth}>
-            <Text style={styles.btnText}>Check /health</Text>
-          </TouchableOpacity>
-        </View>
+            <Text style={styles.label}>API Key (optional)</Text>
+            <TextInput
+              style={styles.input}
+              value={apiKey}
+              onChangeText={(txt) => {
+                setApiKey(txt);
+                setEndpointSavedMsg(null);
+              }}
+              autoCapitalize="none"
+              autoCorrect={false}
+              secureTextEntry
+              placeholder="Leave blank if using account login"
+              placeholderTextColor="#64748b"
+            />
+
+            {endpointSavedMsg && (
+              <Text style={styles.successText}>{endpointSavedMsg}</Text>
+            )}
+
+            <View style={styles.buttonRow}>
+              <TouchableOpacity
+                style={styles.primaryBtn}
+                onPress={() => {
+                  const nextCfg: EndpointConfig = {
+                    apiBaseUrl: apiBaseUrl.trim().replace(/\/+$/, ''),
+                    wsUrl: wsUrl.trim(),
+                    mqttWsUrl: mqttWsUrl.trim(),
+                    apiKey: apiKey.trim(),
+                  };
+                  onApplyConfig(nextCfg);
+                  setEndpointSavedMsg('Saved backend IP & endpoints on device.');
+                }}
+              >
+                <Text style={styles.btnText}>Save &amp; Reconnect</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity style={styles.secondaryBtn} onPress={onTestHealth}>
+                <Text style={styles.btnText}>Check /health</Text>
+              </TouchableOpacity>
+            </View>
+
+            {onResetConfig && (
+              <TouchableOpacity
+                style={[styles.secondaryBtn, { marginTop: 4 }]}
+                onPress={() => {
+                  onResetConfig();
+                  setEndpointSavedMsg('Reset to default build endpoint.');
+                }}
+              >
+                <Text style={styles.btnText}>Reset to Build Default</Text>
+              </TouchableOpacity>
+            )}
+          </>
+        ) : (
+          <>
+            <Text style={styles.helper}>
+              Production build — locked to configured backend endpoint.
+            </Text>
+            <Text style={styles.statusText}>API: {config.apiBaseUrl}</Text>
+            <View style={styles.buttonRow}>
+              <TouchableOpacity style={styles.secondaryBtn} onPress={onTestHealth}>
+                <Text style={styles.btnText}>Check /health</Text>
+              </TouchableOpacity>
+            </View>
+          </>
+        )}
       </View>
 
       <View style={styles.card}>
