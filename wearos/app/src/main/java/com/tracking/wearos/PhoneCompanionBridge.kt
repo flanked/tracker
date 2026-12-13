@@ -23,13 +23,14 @@ import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Companion Bluetooth bridge between the Wear OS watch app and the Android phone app:
- * 1. Primary: Google Play Services Wearable Data Layer over Bluetooth (physical Pixel Watch + phone).
+ * 1. Primary: Google Play Services Wearable Data Layer over Bluetooth (physical Watch + Phone).
  * 2. Emulator Bluetooth Bridge fallback: TCP client to 127.0.0.1:5609 / 10.0.2.2:5609
- *    paired via `adb forward` / `adb reverse` to the emulated Pixel 11 Pro companion app.
+ *    paired via `adb forward` / `adb reverse` to the emulated companion phone app.
  */
 object PhoneCompanionBridge {
     private const val TAG = "PhoneCompanionBridge"
@@ -38,10 +39,10 @@ object PhoneCompanionBridge {
     const val PATH_SCHEDULE_REQUEST = "/tracking/schedule/request"
     const val PATH_SCHEDULE_SYNC = "/tracking/schedule/sync"
     const val PATH_TELEMETRY_STREAM = "/tracking/telemetry/stream"
+    const val PATH_TELEMETRY_RESYNC = "/tracking/telemetry/resync"
+    const val PATH_TELEMETRY_ACK = "/tracking/telemetry/stream/ack"
     const val PATH_SESSION_START = "/tracking/session/start"
     const val PATH_SESSION_STOP = "/tracking/session/stop"
-    const val PATH_SESSION_VERIFY = "/tracking/session/verify"
-    const val PATH_SESSION_RECONCILE = "/tracking/session/reconcile"
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var appContext: Context? = null
@@ -88,8 +89,15 @@ object PhoneCompanionBridge {
             PATH_SCHEDULE_SYNC -> {
                 parseAndSaveSchedule(payloadJson)
             }
-            "/tracking/session/verify/ack",
-            "/tracking/session/reconcile/ack",
+            PATH_TELEMETRY_ACK -> {
+                val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: JSONObject()
+                val batchId = obj.optString("batchId", "")
+                if (batchId.isNotEmpty()) {
+                    pendingAcks.remove("$PATH_TELEMETRY_ACK:$batchId")?.complete(obj)
+                } else {
+                    pendingAcks.remove(PATH_TELEMETRY_ACK)?.complete(obj)
+                }
+            }
             "/tracking/session/start/ack",
             "/tracking/session/stop/ack" -> {
                 val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: JSONObject()
@@ -103,6 +111,7 @@ object PhoneCompanionBridge {
         runCatching {
             val root = JSONObject(payloadJson)
             val backendUrl = root.optString("backendBaseUrl", BuildConfig.BACKEND_BASE_URL)
+            val mqttWsUrl = root.optString("mqttWsUrl", "").takeIf { it.isNotBlank() }
             val authToken = root.optString("authToken", "").takeIf { it.isNotBlank() }
             val userObj = root.optJSONObject("user")
             database.saveCompanionConfig(
@@ -112,6 +121,7 @@ object PhoneCompanionBridge {
                     userId = userObj?.optString("id")?.takeIf { it.isNotBlank() },
                     userDisplayName = userObj?.optString("displayName")?.takeIf { it.isNotBlank() },
                     userEmail = userObj?.optString("email")?.takeIf { it.isNotBlank() },
+                    mqttWsUrl = mqttWsUrl,
                 ),
             )
 
@@ -166,7 +176,7 @@ object PhoneCompanionBridge {
                     continue
                 }
 
-                // 2. Fallback for local emulated Pixel Watch 5 <-> emulated Pixel 11 Pro bridge
+                // 2. Fallback for local emulated watch <-> phone bridge
                 val activeSock = bridgeSocket
                 if (activeSock != null && activeSock.isConnected && !activeSock.isClosed) {
                     _phoneConnected.value = true
@@ -196,7 +206,7 @@ object PhoneCompanionBridge {
                 bridgeSocket = sock
                 bridgeWriter = writer
                 _phoneConnected.value = true
-                Log.i(TAG, "Connected to Pixel phone companion via BT bridge ($host:$BRIDGE_PORT)")
+                Log.i(TAG, "Connected to phone companion via BT bridge ($host:$BRIDGE_PORT)")
 
                 scope.launch {
                     try {
@@ -278,15 +288,37 @@ object PhoneCompanionBridge {
         }
     }
 
-    suspend fun sendLiveTelemetryToPhone(
+    /**
+     * Sends a telemetry batch over Bluetooth to the paired phone and waits for a Bluetooth ACK
+     * confirming delivery. Returns the acknowledged last timestamp (epoch ms) on success, or
+     * `null` on failure/timeout so the watch FIFO retries on backoff without advancing the cursor.
+     */
+    suspend fun sendTelemetryBatchWithAck(
         sessionId: String,
         samplesJson: JSONArray,
-    ): Boolean {
+        isResync: Boolean = false,
+    ): Long? {
+        val batchId = UUID.randomUUID().toString().take(12)
+        val ackKey = "$PATH_TELEMETRY_ACK:$batchId"
+        val deferred = CompletableDeferred<JSONObject>()
+        pendingAcks[ackKey] = deferred
+
         val body = JSONObject()
             .put("sessionId", sessionId)
+            .put("batchId", batchId)
             .put("samples", samplesJson)
             .toString()
-        return sendMessageToPhone(PATH_TELEMETRY_STREAM, body)
+        val path = if (isResync) PATH_TELEMETRY_RESYNC else PATH_TELEMETRY_STREAM
+        val sent = sendMessageToPhone(path, body)
+        if (!sent) {
+            pendingAcks.remove(ackKey)
+            return null
+        }
+
+        val resp = withTimeoutOrNull(6000L) { deferred.await() }
+        pendingAcks.remove(ackKey)
+        if (resp?.optBoolean("ok", false) != true) return null
+        return resp.optLong("lastAckedTimestampMs", 0L)
     }
 
     suspend fun relayStartSession(sessionId: String): Boolean {
@@ -319,84 +351,6 @@ object PhoneCompanionBridge {
             return false
         }
         val resp = withTimeoutOrNull(5000) { deferred.await() }
-        pendingAcks.remove(ackPath)
-        return resp?.optBoolean("ok", false) == true
-    }
-
-    suspend fun relayVerifyChecksum(
-        sessionId: String,
-        checksum: String,
-        sampleCount: Int,
-    ): ChecksumVerifyResult? {
-        val ackPath = "$PATH_SESSION_VERIFY/ack"
-        val deferred = CompletableDeferred<JSONObject>()
-        pendingAcks[ackPath] = deferred
-        val sent = sendMessageToPhone(
-            PATH_SESSION_VERIFY,
-            JSONObject()
-                .put("sessionId", sessionId)
-                .put("clientChecksum", checksum)
-                .put("sampleCount", sampleCount)
-                .toString(),
-        )
-        if (!sent) {
-            pendingAcks.remove(ackPath)
-            return null
-        }
-        val resp = withTimeoutOrNull(8000) { deferred.await() } ?: run {
-            pendingAcks.remove(ackPath)
-            return null
-        }
-        pendingAcks.remove(ackPath)
-        return ChecksumVerifyResult(
-            matched = resp.optBoolean("matched", false),
-            status = resp.optString("status", "finished"),
-            serverChecksum = resp.optString("serverChecksum", ""),
-            serverCount = resp.optInt("serverCount", 0),
-            error = resp.optString("error", "").takeIf { it.isNotBlank() },
-        )
-    }
-
-    suspend fun relayReconcileDataset(
-        sessionId: String,
-        points: List<WatchTrackPoint>,
-        backendClient: BackendDirectClient,
-        cfg: CompanionConfig,
-    ): Boolean {
-        val chunkSize = 250
-        if (points.isEmpty()) {
-            return sendReconcileChunk(sessionId, JSONArray(), true)
-        }
-        var idx = 0
-        while (idx < points.size) {
-            val end = minOf(idx + chunkSize, points.size)
-            val arr = backendClient.pointsToJsonArray(points.subList(idx, end), cfg)
-            val ok = sendReconcileChunk(sessionId, arr, idx == 0)
-            if (!ok) return false
-            idx = end
-        }
-        return true
-    }
-
-    private suspend fun sendReconcileChunk(
-        sessionId: String,
-        samplesJson: JSONArray,
-        replaceExisting: Boolean,
-    ): Boolean {
-        val ackPath = "$PATH_SESSION_RECONCILE/ack"
-        val deferred = CompletableDeferred<JSONObject>()
-        pendingAcks[ackPath] = deferred
-        val body = JSONObject()
-            .put("sessionId", sessionId)
-            .put("samples", samplesJson)
-            .put("replaceExisting", replaceExisting)
-            .toString()
-        val sent = sendMessageToPhone(PATH_SESSION_RECONCILE, body)
-        if (!sent) {
-            pendingAcks.remove(ackPath)
-            return false
-        }
-        val resp = withTimeoutOrNull(10_000) { deferred.await() }
         pendingAcks.remove(ackPath)
         return resp?.optBoolean("ok", false) == true
     }

@@ -150,9 +150,9 @@ export function EditEventModal({
                 {session.status === 'scheduled'
                   ? 'Upcoming Event'
                   : session.status === 'completed'
-                    ? 'Completed Event (Checksum Verified)'
+                    ? 'Completed Event'
                     : session.status === 'finished'
-                      ? 'Finished Event (Pending Checksum Sync)'
+                      ? 'Finished Event'
                       : isSessionEnded(session.status)
                         ? 'Past Event'
                         : 'Active Event'}{' '}

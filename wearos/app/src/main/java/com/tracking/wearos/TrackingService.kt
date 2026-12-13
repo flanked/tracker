@@ -30,9 +30,26 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.time.Instant
 import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.pow
 
+/**
+ * Wear OS foreground tracking service with:
+ * - Local in-memory FIFO + unflushed SQLite buffer (flushed every 1,000 messages and on Stop).
+ * - Ring-capped SQLite cache of the most recent event (`MAX_CACHED_POINTS`, dropping earliest 1,000).
+ * - Dual cursor tracking (no checksum validation):
+ *   1. When Bluetooth-paired with phone: tracks `btAckedCursorMs` for points confirmed delivered
+ *      over Bluetooth to the paired phone.
+ *   2. When directly connected over LTE/Wi-Fi (without BT): publishes over native MQTT QoS 1
+ *      and tracks `mqttAckedCursorMs` for broker `PUBACK`s.
+ * - Exponential retry backoff up to 10s (`1s -> 2s -> 4s -> 8s -> 10s`) on failures/disconnects.
+ * - Optional full re-sync (`ACTION_RESYNC_ALL`) pushing all SQLite stored points to paired phone
+ *   over Bluetooth or directly to MQTT if connected over internet.
+ */
 class TrackingService : Service(), SensorEventListener {
 
     companion object {
@@ -42,13 +59,16 @@ class TrackingService : Service(), SensorEventListener {
         const val ACTION_PAUSE = "com.tracking.wearos.PAUSE"
         const val ACTION_RESUME = "com.tracking.wearos.RESUME"
         const val ACTION_STOP = "com.tracking.wearos.STOP"
-        const val ACTION_RETRY_VERIFY = "com.tracking.wearos.RETRY_VERIFY"
+        const val ACTION_RESYNC_ALL = "com.tracking.wearos.RESYNC_ALL"
         const val EXTRA_SESSION_ID = "session_id"
 
         private const val CHANNEL_ID = "tracking_watch_channel"
         private const val NOTIFICATION_ID = 101
         private const val GPS_INTERVAL_MS = 1000L
         private const val IMU_INTERVAL_MS = 100L
+        private const val BT_BATCH_SIZE = 25
+        private const val RETRY_BASE_MS = 1000L
+        private const val RETRY_MAX_MS = 10_000L
 
         private val _uiState = MutableStateFlow(RecordingUiState())
         val uiState: StateFlow<RecordingUiState> = _uiState
@@ -79,16 +99,23 @@ class TrackingService : Service(), SensorEventListener {
             })
         }
 
-        fun retryPendingVerification(context: Context) {
+        fun pushAllStoredData(context: Context, sessionId: String? = null) {
             context.startService(Intent(context, TrackingService::class.java).apply {
-                action = ACTION_RETRY_VERIFY
+                action = ACTION_RESYNC_ALL
+                if (sessionId != null) putExtra(EXTRA_SESSION_ID, sessionId)
             })
         }
     }
 
+    private data class FifoEntry(
+        val point: WatchTrackPoint,
+        val forceResend: Boolean = false,
+    )
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var db: TrackingDatabaseHelper
     private lateinit var backendClient: BackendDirectClient
+    private val mqttClient = WatchMqttQos1Client()
     private val kalmanFilter = WatchKalmanFilter(targetRateHz = 10)
 
     private val fusedClient by lazy {
@@ -98,10 +125,23 @@ class TrackingService : Service(), SensorEventListener {
         getSystemService(Context.SENSOR_SERVICE) as? SensorManager
     }
 
+    private val queueMutex = Mutex()
+    private val pendingFifo = ArrayDeque<FifoEntry>()
+    private val unflushedSqliteBuffer = ArrayList<WatchTrackPoint>(TrackingDatabaseHelper.FLUSH_BATCH_SIZE)
+
     private var activeSessionId: String? = null
+    private var lastSessionId: String? = null
+    private var btAckedCursorMs: Long = 0L
+    private var mqttAckedCursorMs: Long = 0L
+    private var totalRecordedCount: Int = 0
+    private var sqliteCachedCount: Int = 0
+    private var retryAttempt: Int = 0
+    private var isResyncingAll: Boolean = false
+
     private var accumulatedElapsedMs: Long = 0L
     private var lastResumedAtMs: Long = 0L
     private var timerJob: Job? = null
+    private var drainJob: Job? = null
     private var imuActive = false
     private var lastImuMs = 0L
     private var rotationMatrix = FloatArray(9) { idx -> if (idx % 4 == 0) 1f else 0f }
@@ -123,8 +163,22 @@ class TrackingService : Service(), SensorEventListener {
         super.onCreate()
         db = TrackingDatabaseHelper(applicationContext)
         backendClient = BackendDirectClient(applicationContext)
+
+        // Restore most recent event cursor & any unsent SQLite entries
+        val saved = db.loadCursorState()
+        lastSessionId = saved.sessionId
+        btAckedCursorMs = saved.btCursorMs
+        mqttAckedCursorMs = saved.mqttCursorMs
+        totalRecordedCount = saved.totalRecorded
+        sqliteCachedCount = saved.sqliteCount
+
         PhoneCompanionBridge.initialize(applicationContext) {
-            scope.launch { attemptPendingVerificationIfAny() }
+            // Reconnected to paired phone over Bluetooth — immediately wake drain loop
+            scope.launch {
+                retryAttempt = 0
+                requeueUnsentAfterCursorIfIdle()
+                triggerDrain()
+            }
         }
     }
 
@@ -139,58 +193,71 @@ class TrackingService : Service(), SensorEventListener {
             ACTION_PAUSE -> handlePause()
             ACTION_RESUME -> handleResume()
             ACTION_STOP -> handleStopAndFinish()
-            ACTION_RETRY_VERIFY -> {
-                scope.launch { attemptPendingVerificationIfAny() }
+            ACTION_RESYNC_ALL -> {
+                val sid = intent.getStringExtra(EXTRA_SESSION_ID)
+                scope.launch { handleResyncAll(sid) }
             }
         }
         return START_STICKY
     }
 
     private fun resolveTransportMode(): TransportMode {
-        val hasLte = backendClient.hasLteConnectivity()
         val phoneConnected = PhoneCompanionBridge.phoneConnected.value
+        val hasInternet = backendClient.hasLteConnectivity() || backendClient.hasAnyDirectInternet()
         return when {
-            hasLte -> TransportMode.LTE_DIRECT
             phoneConnected -> TransportMode.PHONE_BT_RELAY
-            backendClient.hasAnyDirectInternet() -> TransportMode.LTE_DIRECT
+            hasInternet -> TransportMode.MQTT_DIRECT
             else -> TransportMode.OFFLINE_LOCAL
         }
     }
 
+    private fun computeBackoffMs(attempt: Int): Long {
+        val exp = 2.0.pow((attempt - 1).coerceAtLeast(0)).toLong()
+        return min(RETRY_MAX_MS, (RETRY_BASE_MS * exp).coerceAtLeast(RETRY_BASE_MS))
+    }
+
     private fun handleStart(sessionId: String) {
+        val isNewSession = lastSessionId != sessionId
         db.prepareForNewEventStart(sessionId)
         db.updateEventStatus(sessionId, "active")
         PhoneCompanionBridge.reloadEventsFromDb()
 
         activeSessionId = sessionId
+        lastSessionId = sessionId
         accumulatedElapsedMs = 0L
         lastResumedAtMs = System.currentTimeMillis()
         kalmanFilter.reset()
+        retryAttempt = 0
+        isResyncingAll = false
 
-        val transport = resolveTransportMode()
-        _uiState.value = RecordingUiState(
-            phase = RecordingPhase.RECORDING,
-            activeEventId = sessionId,
-            elapsedMs = 0L,
-            currentSpeedMps = 0.0,
-            sampleCount = db.countTrackPoints(sessionId),
-            transportMode = transport,
-            phoneConnected = PhoneCompanionBridge.phoneConnected.value,
-            hasLte = backendClient.hasLteConnectivity(),
-            checksumStatusText = null,
-        )
+        scope.launch {
+            queueMutex.withLock {
+                if (isNewSession) {
+                    pendingFifo.clear()
+                    unflushedSqliteBuffer.clear()
+                    btAckedCursorMs = 0L
+                    mqttAckedCursorMs = 0L
+                    totalRecordedCount = 0
+                    sqliteCachedCount = 0
+                    db.saveCursorState(sessionId, 0L, 0L, 0)
+                } else {
+                    sqliteCachedCount = db.countTrackPoints(sessionId)
+                }
+            }
+            updateUiSnapshot(phase = RecordingPhase.RECORDING, syncText = "Recording to FIFO")
+        }
 
-        startForeground(NOTIFICATION_ID, createNotification("Recording Event (1 Hz GPS + 10 Hz Kalman)"))
+        startForeground(NOTIFICATION_ID, createNotification("Recording (1 Hz GPS + 10 Hz Kalman)"))
         startSensors()
         startTimerLoop()
 
         scope.launch {
             val cfg = db.loadCompanionConfig()
             val mode = resolveTransportMode()
-            if (mode == TransportMode.LTE_DIRECT) {
-                backendClient.startSession(cfg, sessionId)
-            } else if (mode == TransportMode.PHONE_BT_RELAY) {
+            if (mode == TransportMode.PHONE_BT_RELAY) {
                 PhoneCompanionBridge.relayStartSession(sessionId)
+            } else if (mode == TransportMode.MQTT_DIRECT) {
+                backendClient.startSession(cfg, sessionId)
             }
         }
     }
@@ -205,7 +272,7 @@ class TrackingService : Service(), SensorEventListener {
             elapsedMs = accumulatedElapsedMs,
             currentSpeedMps = 0.0,
         )
-        startForeground(NOTIFICATION_ID, createNotification("Event Paused — Press side button to resume"))
+        startForeground(NOTIFICATION_ID, createNotification("Event Paused — Side button to resume"))
     }
 
     private fun handleResume() {
@@ -218,13 +285,13 @@ class TrackingService : Service(), SensorEventListener {
             activeEventId = sid,
             transportMode = resolveTransportMode(),
         )
-        startForeground(NOTIFICATION_ID, createNotification("Recording Event (1 Hz GPS + 10 Hz Kalman)"))
+        startForeground(NOTIFICATION_ID, createNotification("Recording (1 Hz GPS + 10 Hz Kalman)"))
         startSensors()
         startTimerLoop()
     }
 
     private fun handleStopAndFinish() {
-        val sid = activeSessionId ?: _uiState.value.activeEventId
+        val sid = activeSessionId ?: _uiState.value.activeEventId ?: lastSessionId
         if (_uiState.value.phase == RecordingPhase.RECORDING) {
             accumulatedElapsedMs += (System.currentTimeMillis() - lastResumedAtMs).coerceAtLeast(0L)
         }
@@ -241,113 +308,92 @@ class TrackingService : Service(), SensorEventListener {
 
         val endedIso = Instant.now().toString()
         db.updateEventStatus(sid, "finished", endedIso)
-        db.setPendingVerifySessionId(sid)
         PhoneCompanionBridge.reloadEventsFromDb()
 
-        val allPoints = db.loadTrackPoints(sid)
-        val (checksumHex, count) = WatchKalmanFilter.computeDatasetChecksum(allPoints)
-
-        _uiState.value = _uiState.value.copy(
-            phase = RecordingPhase.VERIFYING,
-            activeEventId = sid,
-            elapsedMs = accumulatedElapsedMs,
-            currentSpeedMps = 0.0,
-            sampleCount = count,
-            lastChecksumHex = checksumHex,
-            checksumStatusText = "Finished • Verifying SHA-256 ($count pts)...",
-        )
-
         scope.launch {
+            // Flush all remaining buffered FIFO points to SQLite immediately on Stop
+            flushUnflushedToSqlite(sid, flushRemainder = true)
+            db.saveCursorState(sid, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
+
             val cfg = db.loadCompanionConfig()
             val mode = resolveTransportMode()
-            if (mode == TransportMode.LTE_DIRECT) {
-                backendClient.stopSession(cfg, sid)
-            } else if (mode == TransportMode.PHONE_BT_RELAY) {
+            if (mode == TransportMode.PHONE_BT_RELAY) {
                 PhoneCompanionBridge.relayStopSession(sid)
+            } else if (mode == TransportMode.MQTT_DIRECT) {
+                backendClient.stopSession(cfg, sid)
             }
 
-            verifyAndReconcileSession(sid)
+            val pendingCount = queueMutex.withLock { pendingFifo.size }
+            updateUiSnapshot(
+                phase = if (pendingCount > 0) RecordingPhase.SYNCING else RecordingPhase.SYNCED,
+                syncText = if (pendingCount > 0) {
+                    "Saved $sqliteCachedCount pts to SQLite • Syncing $pendingCount..."
+                } else {
+                    "Synced ✓ ($sqliteCachedCount pts cached)"
+                },
+            )
+            triggerDrain()
             stopForeground(STOP_FOREGROUND_REMOVE)
         }
     }
 
-    private suspend fun attemptPendingVerificationIfAny() {
-        val pendingSid = db.getPendingVerifySessionId() ?: return
-        if (_uiState.value.phase == RecordingPhase.RECORDING || _uiState.value.phase == RecordingPhase.PAUSED) {
+    /**
+     * Optional full re-sync: pushes ALL stored SQLite tracking data for the most recent
+     * event to the paired phone (over Bluetooth) or directly to MQTT QoS 1 (over internet).
+     */
+    private suspend fun handleResyncAll(explicitSessionId: String?) {
+        val sid = explicitSessionId ?: activeSessionId ?: lastSessionId ?: db.loadCursorState().sessionId
+        if (sid == null) return
+        lastSessionId = sid
+
+        flushUnflushedToSqlite(sid, flushRemainder = true)
+        val allPoints = db.loadTrackPoints(sid)
+        sqliteCachedCount = allPoints.size
+        if (allPoints.isEmpty()) {
+            updateUiSnapshot(
+                phase = RecordingPhase.SYNCED,
+                syncText = "No cached SQLite points to push",
+            )
             return
         }
-        verifyAndReconcileSession(pendingSid)
+
+        val mode = resolveTransportMode()
+        queueMutex.withLock {
+            pendingFifo.clear()
+            for (pt in allPoints) {
+                pendingFifo.addLast(FifoEntry(pt, forceResend = true))
+            }
+            if (mode == TransportMode.PHONE_BT_RELAY) {
+                btAckedCursorMs = 0L
+            } else if (mode == TransportMode.MQTT_DIRECT) {
+                mqttAckedCursorMs = 0L
+            }
+            isResyncingAll = true
+            retryAttempt = 0
+        }
+        db.saveCursorState(sid, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
+
+        val targetLabel = when (mode) {
+            TransportMode.PHONE_BT_RELAY -> "paired phone (BT)"
+            TransportMode.MQTT_DIRECT -> "MQTT QoS 1"
+            TransportMode.OFFLINE_LOCAL -> "queued (offline)"
+        }
+        updateUiSnapshot(
+            phase = if (mode == TransportMode.OFFLINE_LOCAL) RecordingPhase.PENDING_SYNC else RecordingPhase.SYNCING,
+            syncText = "Pushing all ${allPoints.size} SQLite pts → $targetLabel",
+        )
+        triggerDrain()
     }
 
-    private suspend fun verifyAndReconcileSession(sessionId: String) {
-        val cfg = db.loadCompanionConfig()
-        val points = db.loadTrackPoints(sessionId)
-        val (localChecksum, localCount) = WatchKalmanFilter.computeDatasetChecksum(points)
-        val mode = resolveTransportMode()
-
-        if (mode == TransportMode.OFFLINE_LOCAL) {
-            _uiState.value = _uiState.value.copy(
-                phase = RecordingPhase.FINISHED_PENDING_SYNC,
-                activeEventId = sessionId,
-                sampleCount = localCount,
-                lastChecksumHex = localChecksum,
-                transportMode = mode,
-                checksumStatusText = "Finished • Waiting for LTE/BT to verify checksum",
-            )
-            return
-        }
-
-        var verify = if (mode == TransportMode.LTE_DIRECT) {
-            backendClient.verifyChecksum(cfg, sessionId, localChecksum, localCount)
-        } else {
-            PhoneCompanionBridge.relayVerifyChecksum(sessionId, localChecksum, localCount)
-        }
-
-        if (verify != null && !verify.matched) {
-            _uiState.value = _uiState.value.copy(
-                phase = RecordingPhase.VERIFYING,
-                checksumStatusText = "Checksum mismatch (${verify.serverCount}/$localCount) • Re-uploading SQLite...",
-            )
-            val reconciled = if (mode == TransportMode.LTE_DIRECT) {
-                backendClient.reconcileDataset(cfg, sessionId, points)
-            } else {
-                PhoneCompanionBridge.relayReconcileDataset(sessionId, points, backendClient, cfg)
+    private suspend fun requeueUnsentAfterCursorIfIdle() {
+        val sid = activeSessionId ?: lastSessionId ?: return
+        val cursor = if (PhoneCompanionBridge.phoneConnected.value) btAckedCursorMs else mqttAckedCursorMs
+        queueMutex.withLock {
+            if (pendingFifo.isNotEmpty()) return
+            val unsent = db.loadTrackPointsAfter(sid, cursor)
+            for (pt in unsent) {
+                pendingFifo.addLast(FifoEntry(pt, forceResend = false))
             }
-            if (reconciled) {
-                verify = if (mode == TransportMode.LTE_DIRECT) {
-                    backendClient.verifyChecksum(cfg, sessionId, localChecksum, localCount)
-                } else {
-                    PhoneCompanionBridge.relayVerifyChecksum(sessionId, localChecksum, localCount)
-                }
-            }
-        }
-
-        if (verify?.matched == true) {
-            db.updateEventStatus(sessionId, "completed")
-            db.setPendingVerifySessionId(null)
-            PhoneCompanionBridge.reloadEventsFromDb()
-            PhoneCompanionBridge.requestScheduleFromPhone()
-            _uiState.value = _uiState.value.copy(
-                phase = RecordingPhase.COMPLETED,
-                activeEventId = sessionId,
-                sampleCount = localCount,
-                lastChecksumHex = localChecksum,
-                transportMode = mode,
-                checksumStatusText = "Completed ✓ Checksum verified ($localCount pts)",
-            )
-            Log.i(TAG, "Event $sessionId verified COMPLETED (sha256=${localChecksum.take(12)}..., count=$localCount)")
-        } else {
-            db.updateEventStatus(sessionId, "finished")
-            db.setPendingVerifySessionId(sessionId)
-            PhoneCompanionBridge.reloadEventsFromDb()
-            _uiState.value = _uiState.value.copy(
-                phase = RecordingPhase.FINISHED_PENDING_SYNC,
-                activeEventId = sessionId,
-                sampleCount = localCount,
-                lastChecksumHex = localChecksum,
-                transportMode = mode,
-                checksumStatusText = "Finished • Re-upload pending (${verify?.error ?: "offline"})",
-            )
         }
     }
 
@@ -365,32 +411,236 @@ class TrackingService : Service(), SensorEventListener {
         )
         if (points.isEmpty()) return
 
-        db.insertTrackPoints(points)
-        val totalCount = db.countTrackPoints(sessionId)
+        var shouldFlushSqlite = false
+        queueMutex.withLock {
+            for (pt in points) {
+                pendingFifo.addLast(FifoEntry(pt))
+                unflushedSqliteBuffer.add(pt)
+                totalRecordedCount += 1
+            }
+            shouldFlushSqlite = unflushedSqliteBuffer.size >= TrackingDatabaseHelper.FLUSH_BATCH_SIZE
+        }
+
+        // Flush to SQLite every 1,000 messages (evicting earliest 1,000 if over cap)
+        if (shouldFlushSqlite) {
+            flushUnflushedToSqlite(sessionId, flushRemainder = false)
+        }
+
         val latest = points.last()
-        val mode = resolveTransportMode()
+        updateUiSnapshot(currentSpeedMps = latest.speedMetersPerSec)
+        triggerDrain()
+    }
 
-        _uiState.value = _uiState.value.copy(
-            currentSpeedMps = latest.speedMetersPerSec,
-            sampleCount = totalCount,
-            transportMode = mode,
-            phoneConnected = PhoneCompanionBridge.phoneConnected.value,
-            hasLte = backendClient.hasLteConnectivity(),
-        )
+    private suspend fun flushUnflushedToSqlite(sessionId: String, flushRemainder: Boolean) {
+        while (true) {
+            val batch: List<WatchTrackPoint> = queueMutex.withLock {
+                val size = unflushedSqliteBuffer.size
+                if (size >= TrackingDatabaseHelper.FLUSH_BATCH_SIZE) {
+                    val chunk = ArrayList(unflushedSqliteBuffer.subList(0, TrackingDatabaseHelper.FLUSH_BATCH_SIZE))
+                    unflushedSqliteBuffer.subList(0, TrackingDatabaseHelper.FLUSH_BATCH_SIZE).clear()
+                    chunk
+                } else if (flushRemainder && size > 0) {
+                    val chunk = ArrayList(unflushedSqliteBuffer)
+                    unflushedSqliteBuffer.clear()
+                    chunk
+                } else {
+                    emptyList()
+                }
+            }
+            if (batch.isEmpty()) break
+            val (storedCount, _) = db.insertTrackPointsBatchWithCap(sessionId, batch)
+            sqliteCachedCount = storedCount
+        }
+    }
 
-        val cfg = db.loadCompanionConfig()
-        when (mode) {
-            TransportMode.LTE_DIRECT -> {
-                backendClient.sendLiveBatch(cfg, sessionId, points)
+    private fun triggerDrain() {
+        if (drainJob?.isActive == true) return
+        drainJob = scope.launch {
+            drainFifoLoop()
+        }
+    }
+
+    private suspend fun drainFifoLoop() {
+        while (scope.isActive) {
+            val hasWork = queueMutex.withLock { pendingFifo.isNotEmpty() }
+            if (!hasWork) {
+                isResyncingAll = false
+                lastSessionId?.let { sid ->
+                    db.saveCursorState(sid, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
+                }
+                if (activeSessionId == null && _uiState.value.phase == RecordingPhase.SYNCING) {
+                    updateUiSnapshot(
+                        phase = RecordingPhase.SYNCED,
+                        syncText = "Synced ✓ ($sqliteCachedCount pts cached)",
+                        nextRetrySec = null,
+                    )
+                }
+                return
             }
-            TransportMode.PHONE_BT_RELAY -> {
-                val arr = backendClient.pointsToJsonArray(points, cfg)
-                PhoneCompanionBridge.sendLiveTelemetryToPhone(sessionId, arr)
-            }
-            TransportMode.OFFLINE_LOCAL -> {
-                // Live-only resume: drop missed frames while recording; reconcile post-event via checksum
+
+            val mode = resolveTransportMode()
+            val cfg = db.loadCompanionConfig()
+
+            when (mode) {
+                TransportMode.PHONE_BT_RELAY -> {
+                    // Maintain Bluetooth pair cursor: batch up to BT_BATCH_SIZE entries > btAckedCursorMs
+                    val batch = queueMutex.withLock {
+                        val list = ArrayList<FifoEntry>(BT_BATCH_SIZE)
+                        while (pendingFifo.isNotEmpty() && list.size < BT_BATCH_SIZE) {
+                            val head = pendingFifo.first()
+                            if (!head.forceResend && head.point.recordedAtMs <= btAckedCursorMs) {
+                                pendingFifo.removeFirst()
+                                continue
+                            }
+                            list.add(head)
+                            if (list.size >= BT_BATCH_SIZE) break
+                            // Peek ahead without removing until BT ACK arrives
+                            break
+                        }
+                        if (list.isNotEmpty()) {
+                            val peeked = ArrayList<FifoEntry>(BT_BATCH_SIZE)
+                            for (entry in pendingFifo) {
+                                if (!entry.forceResend && entry.point.recordedAtMs <= btAckedCursorMs) continue
+                                if (peeked.isNotEmpty() && entry.point.sessionId != peeked[0].point.sessionId) break
+                                peeked.add(entry)
+                                if (peeked.size >= BT_BATCH_SIZE) break
+                            }
+                            peeked
+                        } else {
+                            emptyList()
+                        }
+                    }
+
+                    if (batch.isEmpty()) continue
+
+                    val sid = batch[0].point.sessionId
+                    val jsonArr = backendClient.pointsToJsonArray(batch.map { it.point }, cfg)
+                    val ackedMs = PhoneCompanionBridge.sendTelemetryBatchWithAck(
+                        sessionId = sid,
+                        samplesJson = jsonArr,
+                        isResync = isResyncingAll,
+                    )
+
+                    if (ackedMs != null) {
+                        val maxSentMs = batch.maxOf { it.point.recordedAtMs }
+                        val nextCursor = maxOf(btAckedCursorMs, ackedMs, maxSentMs)
+                        queueMutex.withLock {
+                            repeat(batch.size) {
+                                if (pendingFifo.isNotEmpty()) pendingFifo.removeFirst()
+                            }
+                            btAckedCursorMs = nextCursor
+                            retryAttempt = 0
+                        }
+                        db.saveCursorState(sid, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
+                        updateUiSnapshot(
+                            syncText = "BT cursor updated (${formatEpochShort(btAckedCursorMs)})",
+                            nextRetrySec = null,
+                        )
+                    } else {
+                        retryAttempt += 1
+                        val delayMs = computeBackoffMs(retryAttempt)
+                        val delaySec = (delayMs / 1000L).toInt().coerceAtLeast(1)
+                        updateUiSnapshot(
+                            phase = if (activeSessionId == null) RecordingPhase.PENDING_SYNC else _uiState.value.phase,
+                            syncText = "BT retry in ${delaySec}s (${queueMutex.withLock { pendingFifo.size }} pending)",
+                            nextRetrySec = delaySec,
+                        )
+                        delay(delayMs)
+                    }
+                }
+
+                TransportMode.MQTT_DIRECT -> {
+                    // Maintain direct MQTT QoS 1 PUBACK cursor
+                    val head = queueMutex.withLock {
+                        var candidate: FifoEntry? = null
+                        while (pendingFifo.isNotEmpty()) {
+                            val first = pendingFifo.first()
+                            if (!first.forceResend && first.point.recordedAtMs <= mqttAckedCursorMs) {
+                                pendingFifo.removeFirst()
+                                continue
+                            }
+                            candidate = first
+                            break
+                        }
+                        candidate
+                    } ?: continue
+
+                    val pubAcked = mqttClient.publishPointQos1(cfg, head.point)
+                    if (pubAcked) {
+                        queueMutex.withLock {
+                            if (pendingFifo.isNotEmpty()) pendingFifo.removeFirst()
+                            if (head.point.recordedAtMs > mqttAckedCursorMs) {
+                                mqttAckedCursorMs = head.point.recordedAtMs
+                            }
+                            retryAttempt = 0
+                        }
+                        if (queueMutex.withLock { pendingFifo.isEmpty() } || totalRecordedCount % 20 == 0) {
+                            db.saveCursorState(head.point.sessionId, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
+                        }
+                        updateUiSnapshot(
+                            syncText = "MQTT QoS 1 cursor (${formatEpochShort(mqttAckedCursorMs)})",
+                            nextRetrySec = null,
+                        )
+                    } else {
+                        mqttClient.disconnect()
+                        retryAttempt += 1
+                        val delayMs = computeBackoffMs(retryAttempt)
+                        val delaySec = (delayMs / 1000L).toInt().coerceAtLeast(1)
+                        updateUiSnapshot(
+                            phase = if (activeSessionId == null) RecordingPhase.PENDING_SYNC else _uiState.value.phase,
+                            syncText = "MQTT retry in ${delaySec}s (${queueMutex.withLock { pendingFifo.size }} pending)",
+                            nextRetrySec = delaySec,
+                        )
+                        delay(delayMs)
+                    }
+                }
+
+                TransportMode.OFFLINE_LOCAL -> {
+                    retryAttempt += 1
+                    val delayMs = computeBackoffMs(retryAttempt)
+                    val delaySec = (delayMs / 1000L).toInt().coerceAtLeast(1)
+                    updateUiSnapshot(
+                        phase = if (activeSessionId == null) RecordingPhase.PENDING_SYNC else _uiState.value.phase,
+                        syncText = "Offline • Retry in ${delaySec}s (${queueMutex.withLock { pendingFifo.size }} in FIFO)",
+                        nextRetrySec = delaySec,
+                    )
+                    delay(delayMs)
+                }
             }
         }
+    }
+
+    private suspend fun updateUiSnapshot(
+        phase: RecordingPhase? = null,
+        currentSpeedMps: Double? = null,
+        syncText: String? = null,
+        nextRetrySec: Int? = _uiState.value.nextRetryDelaySec,
+    ) {
+        val pendingCount = queueMutex.withLock { pendingFifo.size }
+        val mode = resolveTransportMode()
+        val prev = _uiState.value
+        _uiState.value = prev.copy(
+            phase = phase ?: prev.phase,
+            activeEventId = activeSessionId ?: lastSessionId ?: prev.activeEventId,
+            currentSpeedMps = currentSpeedMps ?: prev.currentSpeedMps,
+            sampleCount = totalRecordedCount,
+            sqliteCachedCount = sqliteCachedCount,
+            pendingFifoCount = pendingCount,
+            btAckedCursorMs = btAckedCursorMs,
+            mqttAckedCursorMs = mqttAckedCursorMs,
+            transportMode = mode,
+            phoneConnected = PhoneCompanionBridge.phoneConnected.value,
+            hasInternet = backendClient.hasLteConnectivity() || backendClient.hasAnyDirectInternet(),
+            syncStatusText = syncText ?: prev.syncStatusText,
+            nextRetryDelaySec = nextRetrySec,
+        )
+    }
+
+    private fun formatEpochShort(epochMs: Long): String {
+        if (epochMs <= 0L) return "--:--:--"
+        return runCatching {
+            Instant.ofEpochMilli(epochMs).toString().substring(11, 19)
+        }.getOrDefault("--:--:--")
     }
 
     private fun startTimerLoop() {
@@ -398,11 +648,17 @@ class TrackingService : Service(), SensorEventListener {
         timerJob = scope.launch {
             while (isActive && _uiState.value.phase == RecordingPhase.RECORDING) {
                 val elapsed = accumulatedElapsedMs + (System.currentTimeMillis() - lastResumedAtMs).coerceAtLeast(0L)
+                val pendingCount = queueMutex.withLock { pendingFifo.size }
                 _uiState.value = _uiState.value.copy(
                     elapsedMs = elapsed,
+                    sampleCount = totalRecordedCount,
+                    sqliteCachedCount = sqliteCachedCount,
+                    pendingFifoCount = pendingCount,
+                    btAckedCursorMs = btAckedCursorMs,
+                    mqttAckedCursorMs = mqttAckedCursorMs,
                     transportMode = resolveTransportMode(),
                     phoneConnected = PhoneCompanionBridge.phoneConnected.value,
-                    hasLte = backendClient.hasLteConnectivity(),
+                    hasInternet = backendClient.hasLteConnectivity() || backendClient.hasAnyDirectInternet(),
                 )
                 delay(250L)
             }
@@ -516,6 +772,8 @@ class TrackingService : Service(), SensorEventListener {
     override fun onDestroy() {
         stopSensors()
         timerJob?.cancel()
+        drainJob?.cancel()
+        mqttClient.disconnect()
         scope.cancel()
         super.onDestroy()
     }

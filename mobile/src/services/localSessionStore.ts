@@ -22,8 +22,7 @@ export interface LocalSessionSyncMeta {
   sessionId: string;
   syncStatus: 'synced' | 'pending_upload';
   uploadedSampleCount: number;
-  checksumVerified?: boolean;
-  localChecksum?: string;
+  lastAckedTimestampMs?: number;
   pendingStop?: boolean;
   remoteSessionId?: string;
   lastError?: string;

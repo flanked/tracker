@@ -77,8 +77,8 @@ data class WatchTrackPoint(
 )
 
 enum class TransportMode(val label: String) {
-    LTE_DIRECT("LTE Direct"),
     PHONE_BT_RELAY("BT → Phone"),
+    MQTT_DIRECT("MQTT QoS 1"),
     OFFLINE_LOCAL("Offline SQLite"),
 }
 
@@ -86,10 +86,18 @@ enum class RecordingPhase {
     IDLE,
     RECORDING,
     PAUSED,
-    VERIFYING,
-    COMPLETED,
-    FINISHED_PENDING_SYNC,
+    SYNCING,
+    SYNCED,
+    PENDING_SYNC,
 }
+
+data class WatchCursorState(
+    val sessionId: String? = null,
+    val btCursorMs: Long = 0L,
+    val mqttCursorMs: Long = 0L,
+    val totalRecorded: Int = 0,
+    val sqliteCount: Int = 0,
+)
 
 data class RecordingUiState(
     val phase: RecordingPhase = RecordingPhase.IDLE,
@@ -97,11 +105,15 @@ data class RecordingUiState(
     val elapsedMs: Long = 0L,
     val currentSpeedMps: Double = 0.0,
     val sampleCount: Int = 0,
+    val sqliteCachedCount: Int = 0,
+    val pendingFifoCount: Int = 0,
+    val btAckedCursorMs: Long = 0L,
+    val mqttAckedCursorMs: Long = 0L,
     val transportMode: TransportMode = TransportMode.OFFLINE_LOCAL,
     val phoneConnected: Boolean = false,
-    val hasLte: Boolean = false,
-    val checksumStatusText: String? = null,
-    val lastChecksumHex: String? = null,
+    val hasInternet: Boolean = false,
+    val syncStatusText: String? = null,
+    val nextRetryDelaySec: Int? = null,
 )
 
 data class CompanionConfig(
@@ -110,12 +122,5 @@ data class CompanionConfig(
     val userId: String?,
     val userDisplayName: String?,
     val userEmail: String?,
-)
-
-data class ChecksumVerifyResult(
-    val matched: Boolean,
-    val status: String,
-    val serverChecksum: String?,
-    val serverCount: Int,
-    val error: String? = null,
+    val mqttWsUrl: String? = null,
 )

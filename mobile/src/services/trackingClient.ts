@@ -2,7 +2,6 @@ import type {
   ActiveDeviceMetadata,
   ActivityType,
   AuthResponse,
-  ChecksumVerificationResponse,
   ClaimTrackerResponse,
   CreateDeviceProfileRequest,
   DeleteSessionResponse,
@@ -15,7 +14,6 @@ import type {
   InviteFriendResponse,
   NearbyDeviceResult,
   PositionHistorySample,
-  ReconcileTelemetryResponse,
   RegisterRequest,
   RevokeDeviceTokenResponse,
   SessionDetailResponse,
@@ -199,34 +197,6 @@ export class TrackingClient {
       {
         method: 'POST',
         body: JSON.stringify({ samples }),
-      },
-    );
-  }
-
-  async verifySessionChecksum(
-    sessionId: string,
-    clientChecksum: string,
-    sampleCount: number,
-  ): Promise<ChecksumVerificationResponse> {
-    return this.jsonFetch<ChecksumVerificationResponse>(
-      `/api/v1/sessions/${encodeURIComponent(sessionId)}/verify-checksum`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ clientChecksum, sampleCount }),
-      },
-    );
-  }
-
-  async reconcileSessionTelemetry(
-    sessionId: string,
-    samples: TelemetryIngestPayload[],
-    replaceExisting = true,
-  ): Promise<ReconcileTelemetryResponse> {
-    return this.jsonFetch<ReconcileTelemetryResponse>(
-      `/api/v1/sessions/${encodeURIComponent(sessionId)}/telemetry/reconcile`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ samples, replaceExisting }),
       },
     );
   }

@@ -1,8 +1,6 @@
 package com.tracking.wearos
 
-import java.security.MessageDigest
 import java.time.Instant
-import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
@@ -16,8 +14,7 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * 10 Hz IMU-Fused Kalman Filter & Smoother-Interpolator for Wear OS (1 Hz GPS + 10 Hz IMU)
- * plus canonical SHA-256 dataset checksum matching `@tracking/shared` bit-for-bit.
+ * 10 Hz IMU-Fused Kalman Filter & Smoother-Interpolator for Wear OS (1 Hz GPS + 10 Hz IMU).
  */
 class WatchKalmanFilter(
     private val targetRateHz: Int = 10,
@@ -29,48 +26,6 @@ class WatchKalmanFilter(
     companion object {
         private const val METERS_PER_DEG_LAT = 111_320.0
         private const val MAX_CLAMPED_ACCEL = 18.0
-
-        private fun normalizeZero(value: Double, decimals: Int): String {
-            val formatted = String.format(Locale.US, "%.${decimals}f", value)
-            val negZero = "-0." + "0".repeat(decimals)
-            return if (formatted == negZero) "0." + "0".repeat(decimals) else formatted
-        }
-
-        /**
-         * Canonical SHA-256 checksum matching `computeTrackDatasetChecksum` in `@tracking/shared`:
-         * Sorted by (recordedAtMs asc, lat6 asc, lon6 asc):
-         *   "<epochMs>|<latFixed6>|<lonFixed6>|<speedFixed2>\n"
-         */
-        fun computeDatasetChecksum(points: List<WatchTrackPoint>): Pair<String, Int> {
-            data class Row(val ms: Long, val lat: String, val lon: String, val speed: String)
-
-            val sorted = points.map { pt ->
-                val speed = if (pt.speedMetersPerSec.isFinite() && pt.speedMetersPerSec >= 0.0) {
-                    pt.speedMetersPerSec
-                } else {
-                    0.0
-                }
-                Row(
-                    ms = pt.recordedAtMs,
-                    lat = normalizeZero(pt.latitude, 6),
-                    lon = normalizeZero(pt.longitude, 6),
-                    speed = normalizeZero(speed, 2),
-                )
-            }.sortedWith(compareBy<Row>({ it.ms }, { it.lat }, { it.lon }))
-
-            val sb = StringBuilder(sorted.size * 40)
-            for (r in sorted) {
-                sb.append(r.ms).append('|')
-                    .append(r.lat).append('|')
-                    .append(r.lon).append('|')
-                    .append(r.speed).append('\n')
-            }
-
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest(sb.toString().toByteArray(Charsets.UTF_8))
-            val hex = digest.joinToString("") { "%02x".format(it) }
-            return hex to sorted.size
-        }
     }
 
     private data class AxisState(

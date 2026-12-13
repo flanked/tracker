@@ -60,34 +60,21 @@ class WatchKalmanFilterTest {
     }
 
     @Test
-    fun canonicalSha256ChecksumIsDeterministic() {
-        val p1 = WatchTrackPoint(
-            sessionId = "s1",
-            recordedAtMs = 1_764_950_400_000L,
-            recordedAtIso = "2025-12-05T16:00:00.000Z",
-            latitude = 43.633200,
-            longitude = -79.418600,
-            altitudeMeters = 85.0,
-            accuracyMeters = 3.0,
-            speedMetersPerSec = 4.0,
-            headingDegrees = 90.0,
-            kalmanFiltered = true,
-            kalmanInterpolated = false,
-            imuFused = true,
+    fun mqttWsUrlResolutionHandlesHttpsHttpAndExplicitUrl() {
+        val explicit = CompanionConfig(
+            backendBaseUrl = "http://192.168.1.10:8080",
+            authToken = "tok",
+            userId = "u1",
+            userDisplayName = "Nate",
+            userEmail = "nate@test.internal",
+            mqttWsUrl = "wss://track.example.com/mqtt",
         )
-        val p2 = p1.copy(
-            recordedAtMs = 1_764_950_400_100L,
-            recordedAtIso = "2025-12-05T16:00:00.100Z",
-            longitude = -79.418595,
-            speedMetersPerSec = 4.1,
-            kalmanInterpolated = true,
-        )
+        assertEquals("wss://track.example.com/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(explicit))
 
-        val (hexOrdered, count1) = WatchKalmanFilter.computeDatasetChecksum(listOf(p1, p2))
-        val (hexReversed, count2) = WatchKalmanFilter.computeDatasetChecksum(listOf(p2, p1))
-        assertEquals(2, count1)
-        assertEquals(2, count2)
-        assertEquals(64, hexOrdered.length)
-        assertEquals(hexOrdered, hexReversed)
+        val httpsCfg = explicit.copy(backendBaseUrl = "https://192.168.1.10", mqttWsUrl = null)
+        assertEquals("wss://192.168.1.10/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(httpsCfg))
+
+        val httpCfg = explicit.copy(backendBaseUrl = "http://192.168.1.10:8080", mqttWsUrl = null)
+        assertEquals("ws://192.168.1.10:9003/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(httpCfg))
     }
 }

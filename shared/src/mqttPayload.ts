@@ -5,6 +5,24 @@
  * Matches `mqtt.md` and `multitracking/mqtt.md` (`type: "track_point"`).
  */
 
+export const SQLITE_FLUSH_BATCH_SIZE = 1000;
+export const SQLITE_MAX_CACHED_POINTS = 50_000;
+export const MQTT_RETRY_INITIAL_MS = 1000;
+export const MQTT_RETRY_MAX_MS = 10_000;
+
+/**
+ * Exponential retry backoff capped at `maxMs` (default 10s: 1s -> 2s -> 4s -> 8s -> 10s).
+ */
+export function computeRetryBackoffMs(
+  attempt: number,
+  initialMs: number = MQTT_RETRY_INITIAL_MS,
+  maxMs: number = MQTT_RETRY_MAX_MS,
+): number {
+  const safeAttempt = Math.max(1, Math.floor(attempt));
+  const delay = initialMs * Math.pow(2, safeAttempt - 1);
+  return Math.min(maxMs, Math.max(initialMs, Math.round(delay)));
+}
+
 export function userTrackingTopic(userId: string): string {
   return `usertracking/${userId.trim()}`;
 }
@@ -413,4 +431,59 @@ export function encodeMqtt311PingReq(): Uint8Array {
 
 export function encodeMqtt311Disconnect(): Uint8Array {
   return new Uint8Array([0xe0, 0x00]);
+}
+
+export interface DecodedMqttControlPackets {
+  connAckCode: number | null;
+  pubAckPacketIds: number[];
+  hasPingResp: boolean;
+}
+
+/**
+ * Parses one or more coalesced MQTT 3.1.1 control packets from a WebSocket binary frame,
+ * extracting `CONNACK` return codes, QoS 1 `PUBACK` packet identifiers, and `PINGRESP`.
+ */
+export function decodeMqtt311ControlPackets(
+  bytes: Uint8Array,
+): DecodedMqttControlPackets {
+  let connAckCode: number | null = null;
+  const pubAckPacketIds: number[] = [];
+  let hasPingResp = false;
+
+  let offset = 0;
+  while (offset + 2 <= bytes.length) {
+    const packetType = (bytes[offset] >> 4) & 0x0f;
+    let remLen = 0;
+    let mult = 1;
+    let idx = offset + 1;
+    let validLen = false;
+    while (idx < bytes.length) {
+      const b = bytes[idx];
+      remLen += (b & 0x7f) * mult;
+      idx += 1;
+      if ((b & 0x80) === 0) {
+        validLen = true;
+        break;
+      }
+      mult *= 128;
+      if (mult > 128 * 128 * 128) break;
+    }
+    if (!validLen || idx + remLen > bytes.length) break;
+
+    if (packetType === 2 && remLen >= 2) {
+      // CONNACK
+      connAckCode = bytes[idx + 1];
+    } else if (packetType === 4 && remLen >= 2) {
+      // PUBACK (QoS 1 acknowledgement)
+      const pid = (bytes[idx] << 8) | bytes[idx + 1];
+      pubAckPacketIds.push(pid);
+    } else if (packetType === 13) {
+      // PINGRESP
+      hasPingResp = true;
+    }
+
+    offset = idx + remLen;
+  }
+
+  return { connAckCode, pubAckPacketIds, hasPingResp };
 }

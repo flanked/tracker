@@ -5,7 +5,7 @@ import com.google.android.gms.wearable.WearableListenerService
 
 /**
  * Receives incoming Bluetooth Wearable Data Layer messages from the Android phone
- * companion app (schedule sync, checksum verification acks, etc.).
+ * companion app (schedule sync, Bluetooth telemetry ACKs, session control ACKs).
  */
 class WatchWearableListenerService : WearableListenerService() {
     override fun onMessageReceived(messageEvent: MessageEvent) {

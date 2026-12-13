@@ -22,6 +22,7 @@ import {
   type TrackingSession,
 } from '@tracking/shared';
 import type { SignalFallbackStatus } from '../services/gpsBleFallbackController';
+import type { TrackingFifoState } from '../services/trackingFifoManager';
 
 interface TrackControlPanelProps {
   activeDevice: ActiveDeviceMetadata;
@@ -31,6 +32,8 @@ interface TrackControlPanelProps {
   trackingRateMode: TrackingRateMode;
   pendingUploadCount: number;
   syncStatusMessage?: string | null;
+  fifoState?: TrackingFifoState;
+  mqttConnected?: boolean;
   activeSession: TrackingSession | null;
   localSampleCount: number;
   lastSample: TelemetryIngestPayload | null;
@@ -47,6 +50,7 @@ interface TrackControlPanelProps {
   }) => void;
   onStopTracking: () => void;
   onSyncPendingUploads: () => void;
+  onResyncAllCached?: () => void;
   onJoinInviteToken: (tokenOrUrl: string) => void;
   onInviteEmailToActive: (email: string) => void;
   onOpenDevicesTab: () => void;
@@ -60,6 +64,8 @@ export function TrackControlPanel({
   trackingRateMode,
   pendingUploadCount,
   syncStatusMessage,
+  fifoState,
+  mqttConnected = false,
   activeSession,
   localSampleCount,
   lastSample,
@@ -69,6 +75,7 @@ export function TrackControlPanel({
   onStartTracking,
   onStopTracking,
   onSyncPendingUploads,
+  onResyncAllCached,
   onJoinInviteToken,
   onInviteEmailToActive,
   onOpenDevicesTab,
@@ -102,6 +109,42 @@ export function TrackControlPanel({
           <TouchableOpacity style={styles.smallBtn} onPress={onSyncPendingUploads}>
             <Text style={styles.smallBtnText}>Sync Now</Text>
           </TouchableOpacity>
+        </View>
+      )}
+
+      {fifoState && (fifoState.sqliteStoredCount > 0 || fifoState.pendingFifoCount > 0) && (
+        <View style={styles.card}>
+          <View style={styles.rowBetween}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.label}>LOCAL FIFO &amp; SQLITE CACHE (MQTT QoS 1)</Text>
+              <Text style={styles.deviceMeta}>
+                MQTT: {mqttConnected ? 'Connected' : 'Reconnecting'} • Pending FIFO:{' '}
+                {fifoState.pendingFifoCount} • SQLite cached: {fifoState.sqliteStoredCount} pts
+              </Text>
+              <Text style={styles.helper}>
+                Cursor:{' '}
+                {fifoState.ackedCursorMs > 0
+                  ? new Date(fifoState.ackedCursorMs).toLocaleTimeString()
+                  : 'Not yet acked'}{' '}
+                ({fifoState.totalAcked} PUBACKs)
+                {fifoState.nextRetryDelayMs
+                  ? ` • Retry in ${(fifoState.nextRetryDelayMs / 1000).toFixed(0)}s`
+                  : ''}
+                {fifoState.resyncingAll ? ' • Re-syncing all cached points...' : ''}
+              </Text>
+            </View>
+            {onResyncAllCached && fifoState.sqliteStoredCount > 0 && (
+              <TouchableOpacity
+                style={styles.smallBtn}
+                disabled={fifoState.resyncingAll}
+                onPress={onResyncAllCached}
+              >
+                <Text style={styles.smallBtnText}>
+                  {fifoState.resyncingAll ? 'Syncing…' : 'Re-Sync All'}
+                </Text>
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
       )}
 

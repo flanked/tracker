@@ -63,7 +63,7 @@ class MainActivity : ComponentActivity() {
                     onPauseEvent = { TrackingService.pauseEvent(this) },
                     onResumeEvent = { TrackingService.resumeEvent(this) },
                     onStopAndFinish = { TrackingService.stopAndFinishEvent(this) },
-                    onRetryVerify = { TrackingService.retryPendingVerification(this) },
+                    onPushAllStored = { sid -> TrackingService.pushAllStoredData(this, sid) },
                     onRequestSync = { PhoneCompanionBridge.requestScheduleFromPhone() },
                 )
             }
@@ -119,7 +119,7 @@ fun WearTrackingApp(
     onPauseEvent: () -> Unit,
     onResumeEvent: () -> Unit,
     onStopAndFinish: () -> Unit,
-    onRetryVerify: () -> Unit,
+    onPushAllStored: (String) -> Unit,
     onRequestSync: () -> Unit,
 ) {
     val events by PhoneCompanionBridge.events.collectAsState()
@@ -172,7 +172,7 @@ fun WearTrackingApp(
                 onPause = onPauseEvent,
                 onResume = onResumeEvent,
                 onStopAndFinish = onStopAndFinish,
-                onRetryVerify = onRetryVerify,
+                onPushAllStored = { onPushAllStored(selectedEvent.id) },
             )
         } else {
             EventFullWatchfacePager(
@@ -376,7 +376,7 @@ fun EventDetailRecordingScreen(
     onPause: () -> Unit,
     onResume: () -> Unit,
     onStopAndFinish: () -> Unit,
-    onRetryVerify: () -> Unit,
+    onPushAllStored: () -> Unit,
 ) {
     val isThisEvent = recState.activeEventId == event.id
     val phase = if (isThisEvent) recState.phase else RecordingPhase.IDLE
@@ -434,7 +434,7 @@ fun EventDetailRecordingScreen(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "${recState.sampleCount} pts (10 Hz Kalman)",
+                        text = "${recState.sampleCount} pts • FIFO ${recState.pendingFifoCount} • SQLite ${recState.sqliteCachedCount}",
                         color = SlateMuted,
                         fontSize = 9.sp,
                     )
@@ -504,67 +504,35 @@ fun EventDetailRecordingScreen(
                 }
             }
 
-            RecordingPhase.VERIFYING -> {
+            RecordingPhase.SYNCING -> {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("FINISHED", color = OrangeAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("SYNCING", color = SkyAccent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = recState.checksumStatusText ?: "Verifying checksum...",
+                        text = recState.syncStatusText ?: "Syncing FIFO (${recState.pendingFifoCount} left)...",
                         color = Color.White,
                         fontSize = 10.sp,
                         textAlign = TextAlign.Center,
                     )
                 }
                 Text(
-                    text = "Keeping SQLite copy",
+                    text = "SQLite cached: ${recState.sqliteCachedCount} pts",
                     color = SlateMuted,
                     fontSize = 9.sp,
                 )
             }
 
-            RecordingPhase.COMPLETED -> {
+            RecordingPhase.SYNCED -> {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
-                        text = "COMPLETED ✓",
+                        text = "SYNCED ✓",
                         color = EmeraldAccent,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.ExtraBold,
                     )
                     Spacer(Modifier.height(3.dp))
                     Text(
-                        text = recState.checksumStatusText ?: "All data verified",
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 10.sp,
-                        textAlign = TextAlign.Center,
-                    )
-                    recState.lastChecksumHex?.let { hex ->
-                        Text(
-                            text = "SHA256: ${hex.take(10)}…",
-                            color = SlateMuted,
-                            fontSize = 9.sp,
-                        )
-                    }
-                }
-                Button(
-                    onClick = onBack,
-                    colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF1E293B)),
-                    modifier = Modifier.height(32.dp),
-                ) {
-                    Text("Events", fontSize = 10.sp)
-                }
-            }
-
-            RecordingPhase.FINISHED_PENDING_SYNC -> {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "FINISHED",
-                        color = OrangeAccent,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = recState.checksumStatusText ?: "Pending checksum upload",
+                        text = recState.syncStatusText ?: "SQLite cached (${recState.sqliteCachedCount} pts)",
                         color = Color(0xFFCBD5E1),
                         fontSize = 10.sp,
                         textAlign = TextAlign.Center,
@@ -572,16 +540,50 @@ fun EventDetailRecordingScreen(
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Button(
-                        onClick = onRetryVerify,
+                        onClick = onPushAllStored,
                         colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
-                        modifier = Modifier.size(width = 74.dp, height = 34.dp),
+                        modifier = Modifier.size(width = 76.dp, height = 34.dp),
                     ) {
-                        Text("Sync", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text("Push All", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                     Button(
                         onClick = onBack,
                         colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF1E293B)),
-                        modifier = Modifier.size(width = 66.dp, height = 34.dp),
+                        modifier = Modifier.size(width = 64.dp, height = 34.dp),
+                    ) {
+                        Text("Events", fontSize = 10.sp)
+                    }
+                }
+            }
+
+            RecordingPhase.PENDING_SYNC -> {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text(
+                        text = "STORED LOCALLY",
+                        color = OrangeAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = recState.syncStatusText ?: "SQLite cached (${recState.sqliteCachedCount} pts)",
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 10.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Button(
+                        onClick = onPushAllStored,
+                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
+                        modifier = Modifier.size(width = 76.dp, height = 34.dp),
+                    ) {
+                        Text("Push All", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Button(
+                        onClick = onBack,
+                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF1E293B)),
+                        modifier = Modifier.size(width = 64.dp, height = 34.dp),
                     ) {
                         Text("Back", fontSize = 10.sp)
                     }
@@ -625,6 +627,16 @@ fun EventDetailRecordingScreen(
                                 .height(38.dp),
                         ) {
                             Text("Start", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    } else if (recState.sqliteCachedCount > 0 && recState.activeEventId == event.id) {
+                        Button(
+                            onClick = onPushAllStored,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
+                            modifier = Modifier
+                                .fillMaxWidth(0.75f)
+                                .height(34.dp),
+                        ) {
+                            Text("Push Cached", fontSize = 11.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                     Text(

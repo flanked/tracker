@@ -10,7 +10,6 @@ import {
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import {
-  computeTrackDatasetChecksum,
   filterSessionsByScope,
   getPastSessionsOrdered,
   getUpcomingSessionsOrdered,
@@ -94,6 +93,11 @@ import {
   MobileMqttTrackingClient,
   resolveMobileMqttWsUrl,
 } from './src/services/mqttTrackingClient';
+import { mobileSqliteTrackStore } from './src/services/sqliteTrackStore';
+import {
+  TrackingFifoManager,
+  type TrackingFifoState,
+} from './src/services/trackingFifoManager';
 import { LoginPanel } from './src/components/LoginPanel';
 import { TrackControlPanel } from './src/components/TrackControlPanel';
 import { UpcomingEventsPanel } from './src/components/UpcomingEventsPanel';
@@ -266,6 +270,28 @@ export default function App() {
   const mqttTrackingClientRef = useRef<MobileMqttTrackingClient>(
     new MobileMqttTrackingClient(),
   );
+  const [mqttConnected, setMqttConnected] = useState(false);
+  const [fifoState, setFifoState] = useState<TrackingFifoState>({
+    sessionId: null,
+    ackedCursorMs: 0,
+    pendingFifoCount: 0,
+    unflushedSqliteCount: 0,
+    sqliteStoredCount: 0,
+    totalRecorded: 0,
+    totalAcked: 0,
+    retryAttempt: 0,
+    nextRetryDelayMs: null,
+    resyncingAll: false,
+    lastError: null,
+  });
+  const fifoManagerRef = useRef<TrackingFifoManager | null>(null);
+  if (!fifoManagerRef.current) {
+    fifoManagerRef.current = new TrackingFifoManager({
+      mqttTransport: mqttTrackingClientRef.current,
+      sqliteStore: mobileSqliteTrackStore,
+      onStateChange: (next) => setFifoState(next),
+    });
+  }
   const bleRef = useRef<BleGpsService>(new BleGpsService());
   const phoneLocRef = useRef<PhoneLocationService>(new PhoneLocationService());
   const imuRef = useRef<ImuSensorService>(new ImuSensorService());
@@ -274,7 +300,6 @@ export default function App() {
   const selectedSessionIdRef = useRef<string | null>(null);
   const isLiveModeRef = useRef<boolean>(false);
   const userRef = useRef<UserProfile | null>(null);
-  const batchQueueRef = useRef<TelemetryIngestPayload[]>([]);
   const syncInFlightRef = useRef(false);
   const handledScheduleStartsRef = useRef<Set<string>>(new Set());
   const uploadedSampleCountRef = useRef<Record<string, number>>({});
@@ -405,31 +430,26 @@ export default function App() {
             status: 'finished',
           });
 
+          const currentUid = userRef.current?.id;
           for (let i = 0; i < payloads.length; i += 400) {
             const chunk = payloads
               .slice(i, i + 400)
               .map((p) => ({ ...p, sessionId: remote.id }));
-            await clientRef.current.reconcileSessionTelemetry(
-              remote.id,
-              chunk,
-              i === 0,
-            );
+            if (currentUid && mqttTrackingClientRef.current.isConnected) {
+              for (const p of chunk) {
+                await mqttTrackingClientRef.current.publishTrackPointQos1(
+                  currentUid,
+                  p,
+                );
+              }
+            } else {
+              await clientRef.current.ingestSessionBatch(remote.id, chunk);
+            }
           }
-
-          const { checksum, sampleCount } = computeTrackDatasetChecksum(samples);
-          const verified = await clientRef.current.verifySessionChecksum(
-            remote.id,
-            checksum,
-            sampleCount,
-          );
-          const finalSession = verified.session ?? {
-            ...remote,
-            status: verified.matched ? 'completed' : 'finished',
-          };
 
           await promoteLocalSessionToRemote(
             session.id,
-            finalSession,
+            remote,
             samples.length,
           );
           uploadedSessions += 1;
@@ -438,39 +458,44 @@ export default function App() {
             await clientRef.current.stopSession(session.id).catch(() => {});
           }
 
-          const { checksum, sampleCount } = computeTrackDatasetChecksum(samples);
-          let verified = await clientRef.current.verifySessionChecksum(
-            session.id,
-            checksum,
-            sampleCount,
-          );
+          const currentUid = userRef.current?.id;
+          const afterMs = meta.lastAckedTimestampMs ?? 0;
+          const remainingPayloads =
+            afterMs > 0
+              ? payloads.filter(
+                  (p) =>
+                    !p.recordedAt || new Date(p.recordedAt).getTime() > afterMs,
+                )
+              : payloads;
 
-          if (!verified.matched) {
-            // Re-upload complete local dataset on checksum mismatch and re-verify
-            for (let i = 0; i < payloads.length; i += 400) {
-              const chunk = payloads.slice(i, i + 400);
-              await clientRef.current.reconcileSessionTelemetry(
+          let latestAckMs = afterMs;
+          if (currentUid && mqttTrackingClientRef.current.isConnected) {
+            for (const p of remainingPayloads) {
+              const ackMs = await mqttTrackingClientRef.current.publishTrackPointQos1(
+                currentUid,
+                p,
+              );
+              if (ackMs > latestAckMs) latestAckMs = ackMs;
+            }
+          } else {
+            for (let i = 0; i < remainingPayloads.length; i += 400) {
+              await clientRef.current.ingestSessionBatch(
                 session.id,
-                chunk,
-                i === 0,
+                remainingPayloads.slice(i, i + 400),
               );
             }
-            verified = await clientRef.current.verifySessionChecksum(
-              session.id,
-              checksum,
-              sampleCount,
-            );
+            const last = remainingPayloads[remainingPayloads.length - 1];
+            if (last?.recordedAt) {
+              latestAckMs = Math.max(latestAckMs, new Date(last.recordedAt).getTime());
+            }
           }
 
-          const finalSession: TrackingSession = verified.session ?? {
-            ...session,
-            status: verified.matched ? 'completed' : 'finished',
-          };
-          await saveLocalSession(finalSession, {
-            syncStatus: verified.matched ? 'synced' : 'pending_upload',
+          await saveLocalSession(session, {
+            syncStatus: 'synced',
             uploadedSampleCount: samples.length,
+            lastAckedTimestampMs: latestAckMs,
             pendingStop: false,
-            lastError: verified.matched ? undefined : 'Checksum verification retry pending',
+            lastError: undefined,
           });
           uploadedSessions += 1;
         }
@@ -541,11 +566,12 @@ export default function App() {
     [sessions],
   );
 
-  // Maintain MQTT-over-WebSocket connection for binary usertracking/<userId> publishing
+  // Maintain MQTT-over-WebSocket connection (QoS 1 PUBACK cursor + 10s backoff retry)
   useEffect(() => {
     const authTok = authTokenRef.current;
     if (!user || !authTok) {
       mqttTrackingClientRef.current.disconnect();
+      setMqttConnected(false);
       return;
     }
     const mqttUrl = resolveMobileMqttWsUrl(config);
@@ -553,61 +579,19 @@ export default function App() {
       url: mqttUrl,
       userId: user.id,
       authToken: authTok,
+      onStatusChange: (connected) => {
+        setMqttConnected(connected);
+        if (connected) {
+          fifoManagerRef.current?.onMqttConnected();
+        }
+      },
     });
+    void fifoManagerRef.current?.restoreFromSqlite(user.id);
     return () => {
       mqttTrackingClientRef.current.disconnect();
+      fifoManagerRef.current?.dispose();
     };
   }, [user?.id, config.apiBaseUrl, config.mqttWsUrl]);
-
-  // Flush queued telemetry samples over MQTT binary usertracking/<userId> (with HTTP fallback)
-  useEffect(() => {
-    if (!activeSession) return;
-    const flushIntervalMs = Math.max(250, Math.round(1000 / Math.min(4, sampleRateHz)));
-    const timer = setInterval(() => {
-      const queued = batchQueueRef.current.splice(0, 100);
-      if (queued.length === 0) return;
-      if (activeSession.id.startsWith('local-')) {
-        // Offline-only session: samples are already persisted locally for upload on reconnect
-        return;
-      }
-
-      const currentUserId = userRef.current?.id;
-      const publishedViaMqtt =
-        currentUserId &&
-        mqttTrackingClientRef.current.publishUserTrackingSamples(
-          currentUserId,
-          queued,
-        );
-
-      if (publishedViaMqtt) {
-        const prevCount = uploadedSampleCountRef.current[activeSession.id] ?? 0;
-        const nextCount = prevCount + queued.length;
-        uploadedSampleCountRef.current[activeSession.id] = nextCount;
-        void updateLocalSyncMeta(activeSession.id, {
-          uploadedSampleCount: nextCount,
-        });
-        return;
-      }
-
-      void clientRef.current
-        .ingestSessionBatch(activeSession.id, queued)
-        .then(() => {
-          const prevCount = uploadedSampleCountRef.current[activeSession.id] ?? 0;
-          const nextCount = prevCount + queued.length;
-          uploadedSampleCountRef.current[activeSession.id] = nextCount;
-          void updateLocalSyncMeta(activeSession.id, {
-            uploadedSampleCount: nextCount,
-          });
-        })
-        .catch(() => {
-          // Backend unreachable during event — mark pending upload so reconnect sync uploads local history
-          void updateLocalSyncMeta(activeSession.id, {
-            syncStatus: 'pending_upload',
-          });
-        });
-    }, flushIntervalMs);
-    return () => clearInterval(timer);
-  }, [activeSession, sampleRateHz]);
 
   const handleIncomingFixes = useCallback(async (payloads: TelemetryIngestPayload[]) => {
     const sess = activeSessionRef.current;
@@ -656,7 +640,7 @@ export default function App() {
       return { ...prev, tracks: nextTracks };
     });
 
-    batchQueueRef.current.push(...enrichedList);
+    void fifoManagerRef.current?.enqueue(enrichedList);
   }, []);
 
   const handleIncomingFix = useCallback(
@@ -831,6 +815,7 @@ export default function App() {
         updatedAt: new Date().toISOString(),
       };
 
+      await fifoManagerRef.current?.startSession(liveSession.id, currentUser.id);
       await saveLocalSession(liveSession, {
         syncStatus: liveSession.id.startsWith('local-')
           ? 'pending_upload'
@@ -863,18 +848,14 @@ export default function App() {
       const sess = activeSessionRef.current;
       if (!sess) return;
 
-      const remaining = batchQueueRef.current.splice(0, 500);
-      let hadUploadFailure = sess.id.startsWith('local-');
-      if (remaining.length > 0 && !sess.id.startsWith('local-')) {
-        try {
-          await clientRef.current.ingestSessionBatch(sess.id, remaining);
-          const prevCount = uploadedSampleCountRef.current[sess.id] ?? 0;
-          uploadedSampleCountRef.current[sess.id] = prevCount + remaining.length;
-        } catch {
-          hadUploadFailure = true;
-        }
-      }
+      // Flush remaining in-memory FIFO buffer to SQLite immediately on Stop
+      const fifoResult = (await fifoManagerRef.current?.stopAndFlushToSqlite()) ?? {
+        storedCount: 0,
+        ackedCursorMs: 0,
+      };
+      const fifoSnapshot = fifoManagerRef.current?.getState();
 
+      let hadUploadFailure = sess.id.startsWith('local-');
       let stopped: TrackingSession = remoteStoppedSession ?? {
         ...sess,
         status: 'finished',
@@ -892,83 +873,13 @@ export default function App() {
         }
       }
 
-      const localSamples = await loadLocalSamples(sess.id);
-      let checksumVerified = false;
-
-      if (!sess.id.startsWith('local-') && !pendingStop) {
-        try {
-          const { checksum, sampleCount } = computeTrackDatasetChecksum(localSamples);
-          let verification = await clientRef.current.verifySessionChecksum(
-            sess.id,
-            checksum,
-            sampleCount,
-          );
-
-          if (!verification.matched) {
-            const fullPayloads: TelemetryIngestPayload[] = localSamples
-              .filter((s) => Boolean(s.location?.coordinates))
-              .map((s) => ({
-                deviceId: s.deviceId,
-                deviceName: s.deviceName,
-                sourceType: s.sourceType,
-                source: s.source ?? 'kf',
-                protocol: s.protocol,
-                sessionId: sess.id,
-                userId: s.userId,
-                userDisplayName: s.userDisplayName,
-                activityType: sess.activityType,
-                entityId: s.entityId,
-                latitude: s.location!.coordinates[1],
-                longitude: s.location!.coordinates[0],
-                altitudeMeters: s.altitudeMeters,
-                x: s.x,
-                y: s.y,
-                z: s.z,
-                accuracyMeters: s.accuracyMeters,
-                speedMetersPerSec: s.speedMetersPerSec,
-                headingDegrees: s.headingDegrees,
-                satellites: s.satellites,
-                hdop: s.hdop,
-                recordedAt: s.recordedAt,
-                metadata: { kalmanFiltered: (s.source ?? 'kf') === 'kf' },
-              }));
-            for (let i = 0; i < fullPayloads.length; i += 400) {
-              await clientRef.current.reconcileSessionTelemetry(
-                sess.id,
-                fullPayloads.slice(i, i + 400),
-                i === 0,
-              );
-            }
-            verification = await clientRef.current.verifySessionChecksum(
-              sess.id,
-              checksum,
-              sampleCount,
-            );
-          }
-
-          checksumVerified = verification.matched;
-          if (verification.session) {
-            stopped = verification.session;
-          } else if (verification.matched) {
-            stopped = { ...stopped, status: 'completed' };
-          }
-        } catch {
-          hadUploadFailure = true;
-        }
-      }
-
-      const uploadedSoFar = checksumVerified
-        ? localSamples.length
-        : (uploadedSampleCountRef.current[sess.id] ?? 0);
-      const needsSync =
-        hadUploadFailure ||
-        pendingStop ||
-        !checksumVerified ||
-        localSamples.length > uploadedSoFar;
+      const pendingInFifo = fifoSnapshot?.pendingFifoCount ?? 0;
+      const needsSync = hadUploadFailure || pendingStop || pendingInFifo > 0;
 
       await saveLocalSession(stopped, {
         syncStatus: needsSync ? 'pending_upload' : 'synced',
-        uploadedSampleCount: uploadedSoFar,
+        uploadedSampleCount: fifoSnapshot?.totalAcked ?? fifoResult.storedCount,
+        lastAckedTimestampMs: fifoResult.ackedCursorMs,
         pendingStop,
       });
 
@@ -1327,10 +1238,11 @@ export default function App() {
       user,
       config.apiBaseUrl,
       authTokenRef.current,
+      resolveMobileMqttWsUrl(config),
     );
-  }, [sessions, user, following, config.apiBaseUrl]);
+  }, [sessions, user, following, config.apiBaseUrl, config.mqttWsUrl]);
 
-  // Subscribe to Wear OS & Apple Watch native relays (Bluetooth schedule sync, live telemetry relay, checksum verify)
+  // Subscribe to Wear OS & Apple Watch native relays (Bluetooth schedule sync + cursor-tracked BT telemetry relay)
   useEffect(() => {
     const unsubWearOs = subscribeWearOsRelay(
       (payload) => {
@@ -1357,21 +1269,46 @@ export default function App() {
                     currentUser,
                     config.apiBaseUrl,
                     authTokenRef.current,
+                    resolveMobileMqttWsUrl(config),
                   );
                 }
-              } else if (msg.path === '/tracking/telemetry/stream') {
-                // Live-only relay from Wear OS over Bluetooth (no backfill replay during active recording)
+              } else if (
+                msg.path === '/tracking/telemetry/stream' ||
+                msg.path === '/tracking/telemetry/resync'
+              ) {
+                // Watch pushed telemetry over Bluetooth: persist/enqueue into phone's MQTT QoS 1 FIFO
+                // and immediately return a Bluetooth ACK with the last received timestamp so the watch
+                // advances its Bluetooth pair cursor.
                 const sid = String(body.sessionId ?? '');
+                const batchId = String(body.batchId ?? '');
                 const samples = Array.isArray(body.samples)
                   ? (body.samples as TelemetryIngestPayload[])
                   : [];
+                let lastReceivedMs = 0;
                 if (sid && samples.length > 0) {
-                  await clientRef.current
-                    .ingestSessionBatch(sid, samples)
-                    .catch(() => {
-                      // Drop missed live frame; watch retains SQLite copy for end-of-event checksum reconcile
-                    });
+                  for (const s of samples) {
+                    const t = s.recordedAt ? new Date(s.recordedAt).getTime() : 0;
+                    if (Number.isFinite(t) && t > lastReceivedMs) lastReceivedMs = t;
+                  }
+                  const uid = userRef.current?.id;
+                  if (uid && fifoManagerRef.current) {
+                    if (fifoManagerRef.current.getState().sessionId !== sid) {
+                      await fifoManagerRef.current.startSession(sid, uid);
+                    }
+                    await fifoManagerRef.current.enqueue(
+                      samples.map((s) => ({ ...s, sessionId: sid, userId: s.userId ?? uid })),
+                    );
+                  } else {
+                    await clientRef.current.ingestSessionBatch(sid, samples).catch(() => {});
+                  }
                 }
+                await sendResponseToWearOsWatch('/tracking/telemetry/stream/ack', {
+                  sessionId: sid,
+                  batchId,
+                  ok: true,
+                  ackedCount: samples.length,
+                  lastAckedTimestampMs: lastReceivedMs,
+                });
               } else if (msg.path === '/tracking/session/start') {
                 const sid = String(body.sessionId ?? '');
                 if (sid) {
@@ -1388,6 +1325,7 @@ export default function App() {
               } else if (msg.path === '/tracking/session/stop') {
                 const sid = String(body.sessionId ?? '');
                 if (sid) {
+                  await fifoManagerRef.current?.stopAndFlushToSqlite();
                   const stopped = await clientRef.current.stopSession(sid);
                   setSessions((prev) =>
                     prev.map((s) => (s.id === stopped.id ? stopped : s)),
@@ -1396,50 +1334,6 @@ export default function App() {
                     sessionId: sid,
                     ok: true,
                     status: stopped.status,
-                  });
-                }
-              } else if (msg.path === '/tracking/session/verify') {
-                const sid = String(body.sessionId ?? '');
-                const clientChecksum = String(body.clientChecksum ?? '');
-                const sampleCount = Number(body.sampleCount ?? 0);
-                if (sid && clientChecksum) {
-                  const res = await clientRef.current.verifySessionChecksum(
-                    sid,
-                    clientChecksum,
-                    sampleCount,
-                  );
-                  if (res.session) {
-                    setSessions((prev) =>
-                      prev.map((s) => (s.id === res.session!.id ? res.session! : s)),
-                    );
-                  }
-                  await sendResponseToWearOsWatch('/tracking/session/verify/ack', {
-                    sessionId: sid,
-                    matched: res.matched,
-                    status: res.status,
-                    serverChecksum: res.serverChecksum,
-                    serverCount: res.serverCount,
-                  });
-                  void refreshSessions();
-                }
-              } else if (msg.path === '/tracking/session/reconcile') {
-                const sid = String(body.sessionId ?? '');
-                const samples = Array.isArray(body.samples)
-                  ? (body.samples as TelemetryIngestPayload[])
-                  : [];
-                const replaceExisting = body.replaceExisting !== false;
-                if (sid) {
-                  const res = await clientRef.current.reconcileSessionTelemetry(
-                    sid,
-                    samples,
-                    replaceExisting,
-                  );
-                  await sendResponseToWearOsWatch('/tracking/session/reconcile/ack', {
-                    sessionId: sid,
-                    ok: true,
-                    replacedCount: res.replacedCount,
-                    serverChecksum: res.serverChecksum,
-                    serverCount: res.serverCount,
                   });
                 }
               }
@@ -2084,6 +1978,8 @@ export default function App() {
               trackingRateMode={trackingRateMode}
               pendingUploadCount={pendingUploadCount}
               syncStatusMessage={syncStatusMessage}
+              fifoState={fifoState}
+              mqttConnected={mqttConnected}
               activeSession={activeSession}
               localSampleCount={localSampleCount}
               lastSample={lastSample}
@@ -2093,6 +1989,11 @@ export default function App() {
               onStartTracking={(opts) => void handleStartTracking(opts)}
               onStopTracking={() => void handleStopTracking()}
               onSyncPendingUploads={() => void syncPendingLocalSessions()}
+              onResyncAllCached={() => {
+                if (userRef.current) {
+                  void fifoManagerRef.current?.resyncAllFromSqlite(userRef.current.id);
+                }
+              }}
               onJoinInviteToken={(tok) => void handleJoinInvite(tok)}
               onInviteEmailToActive={(email) => {
                 if (!activeSession) return;

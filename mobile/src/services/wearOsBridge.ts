@@ -3,6 +3,7 @@ import type { TelemetryIngestPayload, TrackingSession, UserProfile } from '@trac
 
 export interface WatchSchedulePayload {
   backendBaseUrl: string;
+  mqttWsUrl?: string;
   authToken: string | null;
   user: {
     id: string;
@@ -106,12 +107,14 @@ export async function syncScheduleToWearOsWatch(
   user: UserProfile,
   backendBaseUrl: string,
   authToken: string | null,
+  mqttWsUrl?: string,
 ): Promise<boolean> {
   if (Platform.OS !== 'android' || !WearOsModule?.syncScheduleToWatch) {
     return false;
   }
   const payload: WatchSchedulePayload = {
     backendBaseUrl,
+    mqttWsUrl,
     authToken,
     user: {
       id: user.id,
