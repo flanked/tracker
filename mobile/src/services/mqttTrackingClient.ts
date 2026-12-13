@@ -5,10 +5,16 @@ import {
   encodeMqtt311Disconnect,
   encodeMqtt311PingReq,
   encodeMqtt311Publish,
+  encodeMqtt311Subscribe,
+  encodeMqtt311Unsubscribe,
   encodeUserTrackPointJson,
   MQTT_RETRY_INITIAL_MS,
   MQTT_RETRY_MAX_MS,
+  parseSessionStateMqttMessage,
+  parseSessionStateTopic,
+  sessionStateTopic,
   userTrackingTopic,
+  type SessionStateMqttMessage,
   type TelemetryIngestPayload,
 } from '@tracking/shared';
 import type { EndpointConfig } from '../config/env';
@@ -57,12 +63,15 @@ export class MobileMqttTrackingClient {
   private reconnectAttempt = 0;
   private nextPacketId = 1;
   private pendingPubAcks = new Map<number, PendingPubAck>();
+  private desiredSessionIds = new Set<string>();
+  private activeSubscribedSessionIds = new Set<string>();
 
   private currentUrl = '';
   private currentUserId = '';
   private currentToken = '';
   private onStatusChange?: (connected: boolean) => void;
   private onPubAck?: (timestampMs: number, packetId: number) => void;
+  private onSessionState?: (msg: SessionStateMqttMessage) => void;
 
   get isConnected(): boolean {
     return this.connected && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
@@ -74,6 +83,7 @@ export class MobileMqttTrackingClient {
     authToken: string;
     onStatusChange?: (connected: boolean) => void;
     onPubAck?: (timestampMs: number, packetId: number) => void;
+    onSessionState?: (msg: SessionStateMqttMessage) => void;
   }): void {
     this.disconnect();
     this.stopped = false;
@@ -83,7 +93,88 @@ export class MobileMqttTrackingClient {
     this.currentToken = opts.authToken;
     this.onStatusChange = opts.onStatusChange;
     this.onPubAck = opts.onPubAck;
+    this.onSessionState = opts.onSessionState;
     this.openSocket();
+  }
+
+  /**
+   * Synchronizes MQTT QoS 0 subscriptions to `session/<sessionId>/state` for
+   * all sessions scheduled or active for the current day.
+   */
+  syncSessionStateSubscriptions(sessionIds: string[]): void {
+    const nextDesired = new Set(
+      sessionIds.map((id) => id.trim()).filter((id) => Boolean(id) && !id.startsWith('local-')),
+    );
+    const toSubscribe: string[] = [];
+    const toUnsubscribe: string[] = [];
+
+    for (const id of nextDesired) {
+      if (!this.activeSubscribedSessionIds.has(id)) {
+        toSubscribe.push(id);
+      }
+    }
+    for (const id of this.activeSubscribedSessionIds) {
+      if (!nextDesired.has(id)) {
+        toUnsubscribe.push(id);
+      }
+    }
+
+    this.desiredSessionIds = nextDesired;
+    if (!this.isConnected || !this.ws) return;
+
+    if (toSubscribe.length > 0) {
+      try {
+        const pkt = encodeMqtt311Subscribe({
+          packetId: this.allocatePacketId(),
+          topics: toSubscribe.map((id) => ({
+            topic: sessionStateTopic(id),
+            qos: 0,
+          })),
+        });
+        this.ws.send(pkt);
+        for (const id of toSubscribe) {
+          this.activeSubscribedSessionIds.add(id);
+        }
+      } catch {
+        // Will re-subscribe on reconnect
+      }
+    }
+
+    if (toUnsubscribe.length > 0) {
+      try {
+        const pkt = encodeMqtt311Unsubscribe({
+          packetId: this.allocatePacketId(),
+          topics: toUnsubscribe.map((id) => sessionStateTopic(id)),
+        });
+        this.ws.send(pkt);
+        for (const id of toUnsubscribe) {
+          this.activeSubscribedSessionIds.delete(id);
+        }
+      } catch {
+        // Ignore unsubscribe send error
+      }
+    }
+  }
+
+  private flushSessionSubscriptions(): void {
+    this.activeSubscribedSessionIds.clear();
+    if (!this.isConnected || !this.ws || this.desiredSessionIds.size === 0) return;
+    const ids = Array.from(this.desiredSessionIds);
+    try {
+      const pkt = encodeMqtt311Subscribe({
+        packetId: this.allocatePacketId(),
+        topics: ids.map((id) => ({
+          topic: sessionStateTopic(id),
+          qos: 0,
+        })),
+      });
+      this.ws.send(pkt);
+      for (const id of ids) {
+        this.activeSubscribedSessionIds.add(id);
+      }
+    } catch {
+      // Will retry on next reconnect
+    }
   }
 
   /**
@@ -191,6 +282,7 @@ export class MobileMqttTrackingClient {
             this.reconnectAttempt = 0;
             this.onStatusChange?.(true);
             this.startKeepAlive();
+            this.flushSessionSubscriptions();
           } else {
             sock.close();
             return;
@@ -206,12 +298,22 @@ export class MobileMqttTrackingClient {
             pending.resolve(pending.timestampMs);
           }
         }
+
+        for (const pub of decoded.publishes) {
+          const sid = parseSessionStateTopic(pub.topic);
+          if (!sid) continue;
+          const parsed = parseSessionStateMqttMessage(pub.payloadText, sid);
+          if (parsed) {
+            this.onSessionState?.(parsed);
+          }
+        }
       };
 
       const handleDrop = () => {
         const wasConnected = this.connected;
         this.connected = false;
         this.connecting = false;
+        this.activeSubscribedSessionIds.clear();
         if (this.keepAliveTimer) {
           clearInterval(this.keepAliveTimer);
           this.keepAliveTimer = null;

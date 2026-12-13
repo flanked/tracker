@@ -17,6 +17,8 @@ import {
   GpsKalmanInterpolator,
   IMU_FUSION_TARGET_HZ,
   isSessionEnded,
+  isSessionScheduledForToday,
+  isSuperuser,
   isUserPartOfSession,
   KALMAN_INTERPOLATION_TARGET_HZ,
   resolveActiveTrackingDevice,
@@ -35,6 +37,7 @@ import {
   type RevokeDeviceTokenResponse,
   type SessionDetailResponse,
   type SessionFilterScope,
+  type SessionStateMqttMessage,
   type SocialUserSummary,
   type TelemetryIngestPayload,
   type TrackingRateMode,
@@ -77,11 +80,13 @@ import {
   loadLocalSessions,
   loadStoredAuth,
   loadStoredEndpointConfig,
+  loadUserWidgetMinimized,
   promoteLocalSessionToRemote,
   removeLocalSession,
   saveLocalSession,
   saveStoredAuth,
   saveStoredEndpointConfig,
+  saveUserWidgetMinimized,
   updateLocalSyncMeta,
 } from './src/services/localSessionStore';
 import {
@@ -165,6 +170,10 @@ export default function App() {
   const [followers, setFollowers] = useState<SocialUserSummary[]>([]);
   const [deviceProfiles, setDeviceProfiles] = useState<DeviceProfile[]>([]);
   const [activeSession, setActiveSession] = useState<TrackingSession | null>(null);
+  const [locallyStoppedSessions, setLocallyStoppedSessions] = useState<
+    Record<string, TrackingSession>
+  >({});
+  const [userWidgetMinimized, setUserWidgetMinimized] = useState<boolean>(false);
   const [trackingRateMode, setTrackingRateMode] =
     useState<TrackingRateMode>('normal_low_frequency');
   const [pendingUploadCount, setPendingUploadCount] = useState(0);
@@ -300,6 +309,7 @@ export default function App() {
   const phoneLocRef = useRef<PhoneLocationService>(new PhoneLocationService());
   const imuRef = useRef<ImuSensorService>(new ImuSensorService());
   const activeSessionRef = useRef<TrackingSession | null>(null);
+  const locallyStoppedRef = useRef<Record<string, TrackingSession>>({});
   const sessionsRef = useRef<TrackingSession[]>([]);
   const selectedSessionIdRef = useRef<string | null>(null);
   const isLiveModeRef = useRef<boolean>(false);
@@ -309,12 +319,14 @@ export default function App() {
   const uploadedSampleCountRef = useRef<Record<string, number>>({});
 
   activeSessionRef.current = activeSession;
+  locallyStoppedRef.current = locallyStoppedSessions;
   sessionsRef.current = sessions;
   selectedSessionIdRef.current = selectedSessionId;
   isLiveModeRef.current = isLiveMode;
   userRef.current = user;
 
   useEffect(() => {
+    void loadUserWidgetMinimized().then((min) => setUserWidgetMinimized(min));
     return subscribeEventNotifications((record) => {
       setEventBanner(record);
     });
@@ -570,7 +582,7 @@ export default function App() {
     [sessions],
   );
 
-  // Maintain MQTT-over-WebSocket connection (QoS 1 PUBACK cursor + 10s backoff retry)
+  // Maintain MQTT-over-WebSocket connection (QoS 1 PUBACK cursor + 10s backoff retry + QoS 0 session/<id>/state)
   useEffect(() => {
     const authTok = authTokenRef.current;
     if (!user || !authTok) {
@@ -589,6 +601,93 @@ export default function App() {
           fifoManagerRef.current?.onMqttConnected();
         }
       },
+      onSessionState: (msg: SessionStateMqttMessage) => {
+        const currentUser = userRef.current;
+        if (!currentUser) return;
+        const known = sessionsRef.current.find((s) => s.id === msg.sessionId);
+
+        if (msg.status === 'active') {
+          const nextSess: TrackingSession | null = known
+            ? {
+                ...known,
+                status: 'active',
+                startedAt: msg.timestamp || known.startedAt,
+                updatedAt: msg.timestamp || new Date().toISOString(),
+              }
+            : null;
+          if (nextSess) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === nextSess.id ? nextSess : s)),
+            );
+            setSessionDetail((prev) =>
+              prev && prev.session.id === nextSess.id
+                ? { ...prev, session: nextSess }
+                : prev,
+            );
+            const isMember =
+              nextSess.ownerUserId === currentUser.id ||
+              nextSess.participantIds.includes(currentUser.id);
+            const wasStoppedLocally = Boolean(
+              locallyStoppedRef.current[nextSess.id],
+            );
+            if (
+              isMember &&
+              !wasStoppedLocally &&
+              activeSessionRef.current?.id !== nextSess.id &&
+              !activeSessionRef.current
+            ) {
+              handledScheduleStartsRef.current.add(nextSess.id);
+              void notifyEventStarting({
+                session: nextSess,
+                autoStarted: true,
+                triggeredByName:
+                  msg.startedByName && msg.startedByName !== 'auto'
+                    ? msg.startedByName
+                    : 'Scheduled Auto-Start',
+              });
+              void activateLocalTrackingRef.current(nextSess);
+            }
+          }
+          return;
+        }
+
+        if (msg.status === 'complete') {
+          const completedSess: TrackingSession | null = known
+            ? {
+                ...known,
+                status: 'completed',
+                endedAt: msg.timestamp || new Date().toISOString(),
+                updatedAt: msg.timestamp || new Date().toISOString(),
+              }
+            : null;
+
+          // Clear any locally stopped entry once the session is complete
+          setLocallyStoppedSessions((prev) => {
+            if (!prev[msg.sessionId]) return prev;
+            const copy = { ...prev };
+            delete copy[msg.sessionId];
+            return copy;
+          });
+
+          if (completedSess) {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === completedSess.id ? completedSess : s)),
+            );
+            setSessionDetail((prev) =>
+              prev && prev.session.id === completedSess.id
+                ? { ...prev, session: completedSess }
+                : prev,
+            );
+          }
+
+          if (activeSessionRef.current?.id === msg.sessionId) {
+            void stopSessionRef.current(
+              msg.endedBy === 'auto' ? 'scheduled_end' : 'remote_stop',
+              completedSess ?? undefined,
+            );
+          }
+        }
+      },
     });
     void fifoManagerRef.current?.restoreFromSqlite(user.id);
     return () => {
@@ -596,6 +695,23 @@ export default function App() {
       fifoManagerRef.current?.dispose();
     };
   }, [user?.id, config.apiBaseUrl, config.mqttWsUrl]);
+
+  // Subscribe over MQTT WebSocket to `session/<sessionId>/state` for all current-day sessions
+  useEffect(() => {
+    if (!user) {
+      mqttTrackingClientRef.current.syncSessionStateSubscriptions([]);
+      return;
+    }
+    const todaySessionIds = sessions
+      .filter(
+        (s) =>
+          !s.id.startsWith('local-') &&
+          isUserPartOfSession(s, user.id) &&
+          isSessionScheduledForToday(s),
+      )
+      .map((s) => s.id);
+    mqttTrackingClientRef.current.syncSessionStateSubscriptions(todaySessionIds);
+  }, [sessions, user, mqttConnected]);
 
   const handleIncomingFixes = useCallback(async (payloads: TelemetryIngestPayload[]) => {
     const sess = activeSessionRef.current;
@@ -1057,12 +1173,22 @@ export default function App() {
             });
           }
 
-          if (shouldStartTracking && !activeSessionRef.current) {
+          if (
+            shouldStartTracking &&
+            !activeSessionRef.current &&
+            !locallyStoppedRef.current[session.id]
+          ) {
             handledScheduleStartsRef.current.add(session.id);
             void activateLocalTrackingRef.current(session);
           }
         },
         onSessionStopped: ({ session, reason }) => {
+          setLocallyStoppedSessions((prev) => {
+            if (!prev[session.id]) return prev;
+            const copy = { ...prev };
+            delete copy[session.id];
+            return copy;
+          });
           setSessions((prev) =>
             prev.map((s) => (s.id === session.id ? session : s)),
           );
@@ -1074,6 +1200,12 @@ export default function App() {
           }
         },
         onSessionDeleted: (deletedSessionId) => {
+          setLocallyStoppedSessions((prev) => {
+            if (!prev[deletedSessionId]) return prev;
+            const copy = { ...prev };
+            delete copy[deletedSessionId];
+            return copy;
+          });
           void removeLocalSession(deletedSessionId);
           setSessions((prev) => prev.filter((s) => s.id !== deletedSessionId));
           setSessionDetail((prev) =>
@@ -1094,9 +1226,17 @@ export default function App() {
               ? prev.map((s) => (s.id === updated.id ? updated : s))
               : [updated, ...prev];
           });
+          if (isSessionEnded(updated.status)) {
+            setLocallyStoppedSessions((prev) => {
+              if (!prev[updated.id]) return prev;
+              const copy = { ...prev };
+              delete copy[updated.id];
+              return copy;
+            });
+          }
           if (
             activeSessionRef.current?.id === updated.id &&
-            updated.status === 'stopped'
+            isSessionEnded(updated.status)
           ) {
             void stopSessionRef.current('remote_stop', updated);
           }
@@ -1527,8 +1667,108 @@ export default function App() {
     await startActiveInputStream(deviceMeta, sampleRateHz);
   };
 
+  const handleToggleUserWidgetMinimized = useCallback(() => {
+    setUserWidgetMinimized((prev) => {
+      const next = !prev;
+      void saveUserWidgetMinimized(next);
+      return next;
+    });
+  }, []);
+
+  /**
+   * Stops tracking locally on this device (flushing buffered FIFO samples to SQLite)
+   * without ending the event on the server — allowing the user to resume tracking
+   * at any time until the event completes.
+   */
   const handleStopTracking = async () => {
-    await stopSessionTrackingWithReason('manual');
+    const sess = activeSessionRef.current;
+    if (!sess) return;
+    stopActiveInputStreams(true);
+
+    const fifoResult = (await fifoManagerRef.current?.stopAndFlushToSqlite()) ?? {
+      storedCount: 0,
+      ackedCursorMs: 0,
+    };
+    const fifoSnapshot = fifoManagerRef.current?.getState();
+
+    await saveLocalSession(sess, {
+      syncStatus:
+        sess.id.startsWith('local-') || (fifoSnapshot?.pendingFifoCount ?? 0) > 0
+          ? 'pending_upload'
+          : 'synced',
+      uploadedSampleCount: fifoSnapshot?.totalAcked ?? fifoResult.storedCount,
+      lastAckedTimestampMs: fifoResult.ackedCursorMs,
+      pendingStop: false,
+    });
+
+    setLocallyStoppedSessions((prev) => ({
+      ...prev,
+      [sess.id]: sess,
+    }));
+    setActiveSession(null);
+    await refreshPendingUploadCount();
+  };
+
+  /**
+   * Resumes local tracking on a session that was stopped locally while still active.
+   */
+  const handleResumeTracking = async (session: TrackingSession) => {
+    const latest = sessionsRef.current.find((s) => s.id === session.id) ?? session;
+    if (isSessionEnded(latest.status)) {
+      setLocallyStoppedSessions((prev) => {
+        const copy = { ...prev };
+        delete copy[session.id];
+        return copy;
+      });
+      return;
+    }
+    setLocallyStoppedSessions((prev) => {
+      const copy = { ...prev };
+      delete copy[session.id];
+      return copy;
+    });
+    await activateLocalTrackingForSession(latest);
+  };
+
+  /**
+   * Event creator action: marks the event complete on the backend and broadcasts
+   * `session/<sessionId>/state` (`status: "complete"`) to all subscribed clients.
+   */
+  const handleEndEvent = async (session: TrackingSession) => {
+    setLocallyStoppedSessions((prev) => {
+      if (!prev[session.id]) return prev;
+      const copy = { ...prev };
+      delete copy[session.id];
+      return copy;
+    });
+
+    if (activeSessionRef.current?.id === session.id) {
+      await stopSessionTrackingWithReason('manual');
+      return;
+    }
+
+    let ended: TrackingSession = {
+      ...session,
+      status: 'completed',
+      endedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    if (!session.id.startsWith('local-')) {
+      try {
+        ended = await clientRef.current.stopSession(session.id);
+      } catch {
+        // Offline — mark completed locally with pendingStop
+        await saveLocalSession(ended, {
+          syncStatus: 'pending_upload',
+          pendingStop: true,
+        });
+      }
+    }
+    setSessions((prev) => prev.map((s) => (s.id === ended.id ? ended : s)));
+    setSessionDetail((prev) =>
+      prev && prev.session.id === ended.id ? { ...prev, session: ended } : prev,
+    );
+    await refreshPendingUploadCount();
   };
 
   const handleJoinInvite = async (tokenOrUrl: string) => {
@@ -2024,6 +2264,8 @@ export default function App() {
 
           {activeTab === 'track' && (
             <TrackControlPanel
+              currentUserId={user.id}
+              isCurrentUserSuperuser={isSuperuser(user)}
               activeDevice={activeDevice}
               deviceResolutionNote={deviceResolutionNote}
               rateResolutionNote={rateResolutionNote}
@@ -2034,6 +2276,9 @@ export default function App() {
               fifoState={fifoState}
               mqttConnected={mqttConnected}
               activeSession={activeSession}
+              locallyStoppedSessions={Object.values(locallyStoppedSessions).filter(
+                (s) => !isSessionEnded(s.status),
+              )}
               localSampleCount={localSampleCount}
               lastSample={lastSample}
               sampleRateHz={sampleRateHz}
@@ -2041,6 +2286,8 @@ export default function App() {
               kalmanInterpolationEnabled={kalmanInterpolationEnabled}
               onStartTracking={(opts) => void handleStartTracking(opts)}
               onStopTracking={() => void handleStopTracking()}
+              onResumeTracking={(sess) => void handleResumeTracking(sess)}
+              onEndEvent={(sess) => void handleEndEvent(sess)}
               onSyncPendingUploads={() => void syncPendingLocalSessions()}
               onResyncAllCached={() => {
                 if (userRef.current) {
@@ -2061,12 +2308,20 @@ export default function App() {
           {activeTab === 'map' && (
             <SessionMapPanel
               currentUserId={user.id}
+              isCurrentUserSuperuser={isSuperuser(user)}
               followingUserIds={following.map((f) => f.userId)}
               filterScope={sessionFilterScope}
               onChangeFilterScope={setSessionFilterScope}
               sessions={sessions}
               selectedSessionId={selectedSessionId}
               sessionDetail={sessionDetail}
+              activeSessionId={activeSession?.id ?? null}
+              locallyStoppedSessionIds={new Set(Object.keys(locallyStoppedSessions))}
+              userWidgetMinimized={userWidgetMinimized}
+              onToggleUserWidgetMinimized={handleToggleUserWidgetMinimized}
+              onStopLocalTracking={() => void handleStopTracking()}
+              onResumeLocalTracking={(sess) => void handleResumeTracking(sess)}
+              onEndEvent={(sess) => void handleEndEvent(sess)}
               isLiveMode={isLiveMode}
               onActivateLive={() => {
                 if (!selectedSessionId) return;

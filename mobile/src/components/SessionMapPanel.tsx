@@ -28,12 +28,20 @@ import { SpeedTelemetryPanel } from './SpeedTelemetryPanel';
 
 interface SessionMapPanelProps {
   currentUserId: string;
+  isCurrentUserSuperuser?: boolean;
   followingUserIds: string[];
   filterScope: SessionFilterScope;
   onChangeFilterScope: (scope: SessionFilterScope) => void;
   sessions: TrackingSession[];
   selectedSessionId: string | null;
   sessionDetail: SessionDetailResponse | null;
+  activeSessionId?: string | null;
+  locallyStoppedSessionIds?: Set<string>;
+  userWidgetMinimized: boolean;
+  onToggleUserWidgetMinimized: () => void;
+  onStopLocalTracking?: () => void;
+  onResumeLocalTracking?: (session: TrackingSession) => void;
+  onEndEvent?: (session: TrackingSession) => void;
   isLiveMode: boolean;
   onActivateLive: () => void;
   onScrubAwayFromLive: () => void;
@@ -47,12 +55,20 @@ interface SessionMapPanelProps {
 
 export function SessionMapPanel({
   currentUserId,
+  isCurrentUserSuperuser = false,
   followingUserIds,
   filterScope,
   onChangeFilterScope,
   sessions,
   selectedSessionId,
   sessionDetail,
+  activeSessionId = null,
+  locallyStoppedSessionIds,
+  userWidgetMinimized,
+  onToggleUserWidgetMinimized,
+  onStopLocalTracking,
+  onResumeLocalTracking,
+  onEndEvent,
   isLiveMode,
   onActivateLive,
   onScrubAwayFromLive,
@@ -440,6 +456,63 @@ export function SessionMapPanel({
           </View>
         )}
 
+        {sessionDetail &&
+          sessionDetail.session.status === 'active' &&
+          (() => {
+            const sess = sessionDetail.session;
+            const isRecordingThis = activeSessionId === sess.id;
+            const isLocallyStoppedThis = Boolean(
+              locallyStoppedSessionIds?.has(sess.id),
+            );
+            const isCreator =
+              sess.ownerUserId === currentUserId || isCurrentUserSuperuser;
+            if (!isRecordingThis && !isLocallyStoppedThis && !isCreator) {
+              return null;
+            }
+            return (
+              <View style={styles.activeEventControlBar}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.activeEventBarTitle}>
+                    {isRecordingThis
+                      ? '● Recording Active'
+                      : isLocallyStoppedThis
+                        ? '⏸ Stopped Locally'
+                        : '● Active Event'}
+                  </Text>
+                  <Text style={styles.activeEventBarSub} numberOfLines={1}>
+                    {sess.locationName}
+                  </Text>
+                </View>
+                <View style={styles.activeEventBarBtns}>
+                  {isRecordingThis && onStopLocalTracking && (
+                    <TouchableOpacity
+                      style={styles.barStopLocalBtn}
+                      onPress={onStopLocalTracking}
+                    >
+                      <Text style={styles.barBtnText}>Stop</Text>
+                    </TouchableOpacity>
+                  )}
+                  {isLocallyStoppedThis && !isRecordingThis && onResumeLocalTracking && (
+                    <TouchableOpacity
+                      style={styles.barResumeBtn}
+                      onPress={() => onResumeLocalTracking(sess)}
+                    >
+                      <Text style={styles.barBtnText}>▶ Resume</Text>
+                    </TouchableOpacity>
+                  )}
+                  {isCreator && onEndEvent && (
+                    <TouchableOpacity
+                      style={styles.barEndEventBtn}
+                      onPress={() => onEndEvent(sess)}
+                    >
+                      <Text style={styles.barBtnText}>End Event</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+              </View>
+            );
+          })()}
+
         {selectedTrack && sessionDetail && (() => {
           const claimCheck =
             selectedTrack.isAnonymousTracker && selectedTrack.trackerId
@@ -482,6 +555,8 @@ export function SessionMapPanel({
               windowSeconds={speedWindowSeconds}
               onChangeWindowSeconds={setSpeedWindowSeconds}
               color={trackColorMap[selectedTrack.userId] ?? TRACK_COLORS[0]}
+              minimized={userWidgetMinimized}
+              onToggleMinimized={onToggleUserWidgetMinimized}
             />
           );
         })()}
@@ -789,4 +864,37 @@ const styles = StyleSheet.create({
   eventMenuBtnText: { color: '#e2e8f0', fontSize: 15, fontWeight: '800' },
   statusBadge: { fontSize: 11, fontWeight: '800' },
   cardMeta: { color: '#cbd5e1', fontSize: 12 },
+  activeEventControlBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#0f172a',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#10b981',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  activeEventBarTitle: { color: '#34d399', fontSize: 11, fontWeight: '800' },
+  activeEventBarSub: { color: '#f8fafc', fontSize: 13, fontWeight: '700' },
+  activeEventBarBtns: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  barStopLocalBtn: {
+    backgroundColor: '#d97706',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  barResumeBtn: {
+    backgroundColor: '#10b981',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  barEndEventBtn: {
+    backgroundColor: '#ef4444',
+    borderRadius: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  barBtnText: { color: '#ffffff', fontSize: 12, fontWeight: '800' },
 });

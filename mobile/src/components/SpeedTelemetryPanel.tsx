@@ -41,6 +41,8 @@ interface SpeedTelemetryPanelProps {
   windowSeconds: number;
   onChangeWindowSeconds: (seconds: number) => void;
   color: string;
+  minimized?: boolean;
+  onToggleMinimized?: () => void;
 }
 
 export function SpeedTelemetryPanel({
@@ -58,10 +60,12 @@ export function SpeedTelemetryPanel({
   windowSeconds,
   onChangeWindowSeconds,
   color,
+  minimized = false,
+  onToggleMinimized,
 }: SpeedTelemetryPanelProps) {
   const summary = computeSpeedWindow(track.samples, cursorMs, windowSeconds);
   const maxForScale = Math.max(summary.maxSpeedMetersPerSec, 1);
-  const rows = summary.rows.slice(-8);
+  const rows = summary.rows.slice(-10);
   const activeSample = (() => {
     if (track.samples.length === 0) return null;
     if (cursorMs === null) return track.samples[track.samples.length - 1];
@@ -124,8 +128,38 @@ export function SpeedTelemetryPanel({
           <Text style={styles.role}>
             {track.isAnonymousTracker ? 'TRACKER' : isHost ? 'HOST' : 'PLAYER'}
           </Text>
+          {onToggleMinimized && (
+            <TouchableOpacity
+              accessibilityLabel={
+                minimized
+                  ? 'Expand selected user telemetry widget'
+                  : 'Minimize selected user telemetry widget'
+              }
+              style={styles.minimizeBtn}
+              onPress={onToggleMinimized}
+            >
+              <Text style={styles.minimizeBtnText}>
+                {minimized ? 'Expand ▸' : 'Minimize ▾'}
+              </Text>
+            </TouchableOpacity>
+          )}
         </View>
       </View>
+
+      {minimized ? (
+        <TouchableOpacity
+          style={styles.minimizedSummaryRow}
+          onPress={onToggleMinimized}
+        >
+          <Text style={styles.minimizedSpeed}>
+            {summary.currentSpeedMetersPerSec.toFixed(2)} m/s
+          </Text>
+          <Text style={styles.meta}>
+            • {summary.currentCompassCardinal} • {track.samples.length} pts (tap to expand)
+          </Text>
+        </TouchableOpacity>
+      ) : (
+        <>
 
       {track.isAnonymousTracker && (
         <View style={styles.claimBox}>
@@ -360,6 +394,8 @@ export function SpeedTelemetryPanel({
           })}
         </View>
       )}
+        </>
+      )}
     </View>
   );
 }
@@ -398,6 +434,31 @@ const styles = StyleSheet.create({
   name: { color: '#f8fafc', fontSize: 15, fontWeight: '800' },
   clickableName: { color: '#38bdf8', textDecorationLine: 'underline' },
   role: { color: '#34d399', fontSize: 10, fontWeight: '800' },
+  minimizeBtn: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+    borderWidth: 1,
+    borderColor: '#334155',
+    backgroundColor: '#1e293b',
+  },
+  minimizeBtnText: {
+    color: '#cbd5e1',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  minimizedSummaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingTop: 2,
+  },
+  minimizedSpeed: {
+    color: '#38bdf8',
+    fontSize: 13,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
   meta: { color: '#94a3b8', fontSize: 12 },
   coordBlock: { gap: 4 },
   sourceBadgeRow: {

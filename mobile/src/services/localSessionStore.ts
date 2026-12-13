@@ -15,6 +15,7 @@ const ENDPOINT_CONFIG_KEY = 'tracking.endpoint_config.v1';
 const LOCAL_SESSIONS_KEY = 'tracking.local_sessions.v1';
 const LOCAL_SYNC_META_KEY = 'tracking.local_sync_meta.v1';
 const LOCAL_SAMPLES_PREFIX = 'tracking.local_samples.v1.';
+const USER_WIDGET_MINIMIZED_KEY = 'tracking.user_widget_minimized.v1';
 
 export interface StoredAuthState {
   token: string;
@@ -36,6 +37,26 @@ export interface PendingLocalSessionUpload {
   session: TrackingSession;
   meta: LocalSessionSyncMeta;
   samples: PositionHistorySample[];
+}
+
+export async function loadUserWidgetMinimized(): Promise<boolean> {
+  try {
+    const raw = await AsyncStorage.getItem(USER_WIDGET_MINIMIZED_KEY);
+    return raw === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export async function saveUserWidgetMinimized(minimized: boolean): Promise<void> {
+  try {
+    await AsyncStorage.setItem(
+      USER_WIDGET_MINIMIZED_KEY,
+      minimized ? 'true' : 'false',
+    );
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 export async function loadStoredAuth(): Promise<StoredAuthState | null> {

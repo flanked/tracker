@@ -145,16 +145,47 @@ async function main(): Promise<void> {
     mqttConfigPublisher,
   });
 
-  // Periodically stop active sessions that have passed their scheduled end time
-  const expiryTimer = setInterval(() => {
+  // Periodically auto-start due scheduled sessions and auto-complete expired sessions,
+  // broadcasting QoS 0 MQTT notifications on `session/<sessionId>/state`
+  const scheduleTimer = setInterval(() => {
+    void tracking
+      .startDueScheduledSessions()
+      .then((startedList) => {
+        for (const started of startedList) {
+          hub.notifySessionStarted(started, 'auto', 'auto');
+          mqttConfigPublisher.publishSessionState(started.id, {
+            status: 'active',
+            timestamp: started.startedAt,
+            startedBy: 'auto',
+            startedByName: 'auto',
+          });
+          app.log.info(
+            { sessionId: started.id, locationName: started.locationName },
+            'Auto-started session at scheduled start time',
+          );
+        }
+      })
+      .catch((err) => {
+        app.log.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          'Scheduled session start-time check failed',
+        );
+      });
+
     void tracking
       .stopExpiredScheduledSessions()
       .then((stoppedList) => {
         for (const stopped of stoppedList) {
           hub.notifySessionStopped(stopped, 'scheduled_end');
+          mqttConfigPublisher.publishSessionState(stopped.id, {
+            status: 'complete',
+            timestamp: stopped.endedAt ?? new Date().toISOString(),
+            endedBy: 'auto',
+            endedByName: 'auto',
+          });
           app.log.info(
             { sessionId: stopped.id, locationName: stopped.locationName },
-            'Auto-stopped session at scheduled end time',
+            'Auto-completed session at scheduled end time',
           );
         }
       })
@@ -164,10 +195,10 @@ async function main(): Promise<void> {
           'Scheduled session end-time check failed',
         );
       });
-  }, 10_000);
+  }, 5_000);
 
   const shutdown = async (signal: string) => {
-    clearInterval(expiryTimer);
+    clearInterval(scheduleTimer);
     app.log.info({ signal }, 'Shutting down tracking backend');
     await mqttConfigPublisher.close();
     await app.close();

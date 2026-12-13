@@ -35,6 +35,132 @@ export function deviceConfigTopic(deviceId: string): string {
   return `deviceconfig/${deviceId.trim()}`;
 }
 
+export function sessionStateTopic(sessionId: string): string {
+  return `session/${sessionId.trim()}/state`;
+}
+
+export function parseSessionStateTopic(topic: string): string | null {
+  const match = /^session\/([^/]+)\/state$/.exec(topic.trim());
+  return match ? match[1] : null;
+}
+
+export type SessionStateMqttStatus = 'active' | 'complete';
+
+export interface SessionStateMqttMessage {
+  sessionId: string;
+  status: SessionStateMqttStatus;
+  timestamp: string;
+  timestamp_ms: number;
+  /** User ID (or 'auto' when triggered automatically by schedule) */
+  startedBy?: string;
+  /** Human-readable display name of the user who started the event, or 'auto' */
+  startedByName?: string;
+  /** User ID (or 'auto' when ended automatically by schedule) */
+  endedBy?: string;
+  /** Human-readable display name of the user who ended the event, or 'auto' */
+  endedByName?: string;
+}
+
+export function parseSessionStateMqttMessage(
+  raw: string,
+  fallbackSessionId?: string,
+): SessionStateMqttMessage | null {
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    const sessionId =
+      typeof obj.sessionId === 'string' && obj.sessionId.trim()
+        ? obj.sessionId.trim()
+        : fallbackSessionId ?? '';
+    const rawStatus =
+      typeof obj.status === 'string' ? obj.status.trim().toLowerCase() : '';
+    const status: SessionStateMqttStatus | null =
+      rawStatus === 'active'
+        ? 'active'
+        : rawStatus === 'complete' ||
+            rawStatus === 'completed' ||
+            rawStatus === 'finished' ||
+            rawStatus === 'stopped'
+          ? 'complete'
+          : null;
+    if (!sessionId || !status) return null;
+    const timestamp =
+      typeof obj.timestamp === 'string' && obj.timestamp.trim()
+        ? obj.timestamp.trim()
+        : new Date().toISOString();
+    const timestamp_ms =
+      typeof obj.timestamp_ms === 'number' && Number.isFinite(obj.timestamp_ms)
+        ? obj.timestamp_ms
+        : Date.parse(timestamp) || Date.now();
+    return {
+      sessionId,
+      status,
+      timestamp,
+      timestamp_ms,
+      startedBy: typeof obj.startedBy === 'string' ? obj.startedBy : undefined,
+      startedByName:
+        typeof obj.startedByName === 'string' ? obj.startedByName : undefined,
+      endedBy: typeof obj.endedBy === 'string' ? obj.endedBy : undefined,
+      endedByName:
+        typeof obj.endedByName === 'string' ? obj.endedByName : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns true if the session is active today, scheduled to start today,
+ * or spans the current local calendar day.
+ */
+export function isSessionScheduledForToday(
+  session: {
+    status: string;
+    startedAt?: string;
+    scheduledStartAt?: string;
+    scheduledEndAt?: string;
+  },
+  now: Date = new Date(),
+): boolean {
+  if (session.status === 'active') return true;
+  if (
+    session.status === 'completed' ||
+    session.status === 'finished' ||
+    session.status === 'stopped'
+  ) {
+    return false;
+  }
+  const dayStart = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    0,
+    0,
+    0,
+    0,
+  ).getTime();
+  const dayEnd = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    23,
+    59,
+    59,
+    999,
+  ).getTime();
+
+  const refStartStr = session.scheduledStartAt ?? session.startedAt;
+  const startMs = refStartStr ? Date.parse(refStartStr) : NaN;
+  const endMs = session.scheduledEndAt ? Date.parse(session.scheduledEndAt) : NaN;
+
+  if (Number.isFinite(startMs) && startMs >= dayStart && startMs <= dayEnd) {
+    return true;
+  }
+  if (Number.isFinite(startMs) && Number.isFinite(endMs)) {
+    return startMs <= dayEnd && endMs >= dayStart;
+  }
+  return false;
+}
+
 export const MQTT_SHORT_KEY_MAP = {
   type: 'tp',
   event_id: 'ev',
@@ -433,26 +559,103 @@ export function encodeMqtt311Disconnect(): Uint8Array {
   return new Uint8Array([0xe0, 0x00]);
 }
 
+export function encodeMqtt311Subscribe(opts: {
+  packetId: number;
+  topics: Array<{ topic: string; qos?: 0 | 1 }>;
+}): Uint8Array {
+  const parts: Uint8Array[] = [
+    new Uint8Array([(opts.packetId >> 8) & 0xff, opts.packetId & 0xff]),
+  ];
+  for (const item of opts.topics) {
+    parts.push(encodeMqttString(item.topic));
+    parts.push(new Uint8Array([item.qos ?? 0]));
+  }
+  return wrapMqttPacket(0x82, concatUint8(parts));
+}
+
+export function encodeMqtt311Unsubscribe(opts: {
+  packetId: number;
+  topics: string[];
+}): Uint8Array {
+  const parts: Uint8Array[] = [
+    new Uint8Array([(opts.packetId >> 8) & 0xff, opts.packetId & 0xff]),
+  ];
+  for (const topic of opts.topics) {
+    parts.push(encodeMqttString(topic));
+  }
+  return wrapMqttPacket(0xa2, concatUint8(parts));
+}
+
+export function decodeUtf8Bytes(bytes: Uint8Array): string {
+  let out = '';
+  let i = 0;
+  while (i < bytes.length) {
+    const c = bytes[i];
+    if (c < 0x80) {
+      out += String.fromCharCode(c);
+      i += 1;
+    } else if ((c & 0xe0) === 0xc0 && i + 1 < bytes.length) {
+      const cp = ((c & 0x1f) << 6) | (bytes[i + 1] & 0x3f);
+      out += String.fromCharCode(cp);
+      i += 2;
+    } else if ((c & 0xf0) === 0xe0 && i + 2 < bytes.length) {
+      const cp =
+        ((c & 0x0f) << 12) |
+        ((bytes[i + 1] & 0x3f) << 6) |
+        (bytes[i + 2] & 0x3f);
+      out += String.fromCharCode(cp);
+      i += 3;
+    } else if ((c & 0xf8) === 0xf0 && i + 3 < bytes.length) {
+      const cp =
+        (((c & 0x07) << 18) |
+          ((bytes[i + 1] & 0x3f) << 12) |
+          ((bytes[i + 2] & 0x3f) << 6) |
+          (bytes[i + 3] & 0x3f)) -
+        0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      i += 4;
+    } else {
+      i += 1;
+    }
+  }
+  return out;
+}
+
+export interface DecodedMqttPublishPacket {
+  topic: string;
+  payloadText: string;
+  qos: number;
+  retain: boolean;
+  packetId?: number;
+}
+
 export interface DecodedMqttControlPackets {
   connAckCode: number | null;
   pubAckPacketIds: number[];
+  subAckPacketIds: number[];
+  unsubAckPacketIds: number[];
+  publishes: DecodedMqttPublishPacket[];
   hasPingResp: boolean;
 }
 
 /**
  * Parses one or more coalesced MQTT 3.1.1 control packets from a WebSocket binary frame,
- * extracting `CONNACK` return codes, QoS 1 `PUBACK` packet identifiers, and `PINGRESP`.
+ * extracting `CONNACK`, `PUBLISH`, `PUBACK`, `SUBACK`, `UNSUBACK`, and `PINGRESP`.
  */
 export function decodeMqtt311ControlPackets(
   bytes: Uint8Array,
 ): DecodedMqttControlPackets {
   let connAckCode: number | null = null;
   const pubAckPacketIds: number[] = [];
+  const subAckPacketIds: number[] = [];
+  const unsubAckPacketIds: number[] = [];
+  const publishes: DecodedMqttPublishPacket[] = [];
   let hasPingResp = false;
 
   let offset = 0;
   while (offset + 2 <= bytes.length) {
-    const packetType = (bytes[offset] >> 4) & 0x0f;
+    const firstByte = bytes[offset];
+    const packetType = (firstByte >> 4) & 0x0f;
     let remLen = 0;
     let mult = 1;
     let idx = offset + 1;
@@ -473,10 +676,35 @@ export function decodeMqtt311ControlPackets(
     if (packetType === 2 && remLen >= 2) {
       // CONNACK
       connAckCode = bytes[idx + 1];
+    } else if (packetType === 3 && remLen >= 2) {
+      // PUBLISH (incoming subscription message)
+      const qos = (firstByte >> 1) & 0x03;
+      const retain = Boolean(firstByte & 0x01);
+      const topicLen = (bytes[idx] << 8) | bytes[idx + 1];
+      let cursor = idx + 2;
+      if (cursor + topicLen <= idx + remLen) {
+        const topic = decodeUtf8Bytes(bytes.subarray(cursor, cursor + topicLen));
+        cursor += topicLen;
+        let packetId: number | undefined;
+        if (qos > 0 && cursor + 2 <= idx + remLen) {
+          packetId = (bytes[cursor] << 8) | bytes[cursor + 1];
+          cursor += 2;
+        }
+        const payloadText = decodeUtf8Bytes(bytes.subarray(cursor, idx + remLen));
+        publishes.push({ topic, payloadText, qos, retain, packetId });
+      }
     } else if (packetType === 4 && remLen >= 2) {
       // PUBACK (QoS 1 acknowledgement)
       const pid = (bytes[idx] << 8) | bytes[idx + 1];
       pubAckPacketIds.push(pid);
+    } else if (packetType === 9 && remLen >= 2) {
+      // SUBACK
+      const pid = (bytes[idx] << 8) | bytes[idx + 1];
+      subAckPacketIds.push(pid);
+    } else if (packetType === 11 && remLen >= 2) {
+      // UNSUBACK
+      const pid = (bytes[idx] << 8) | bytes[idx + 1];
+      unsubAckPacketIds.push(pid);
     } else if (packetType === 13) {
       // PINGRESP
       hasPingResp = true;
@@ -485,5 +713,12 @@ export function decodeMqtt311ControlPackets(
     offset = idx + remLen;
   }
 
-  return { connAckCode, pubAckPacketIds, hasPingResp };
+  return {
+    connAckCode,
+    pubAckPacketIds,
+    subAckPacketIds,
+    unsubAckPacketIds,
+    publishes,
+    hasPingResp,
+  };
 }

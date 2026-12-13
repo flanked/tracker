@@ -25,6 +25,8 @@ import type { SignalFallbackStatus } from '../services/gpsBleFallbackController'
 import type { TrackingFifoState } from '../services/trackingFifoManager';
 
 interface TrackControlPanelProps {
+  currentUserId: string;
+  isCurrentUserSuperuser?: boolean;
   activeDevice: ActiveDeviceMetadata;
   deviceResolutionNote?: string;
   rateResolutionNote?: string;
@@ -35,6 +37,7 @@ interface TrackControlPanelProps {
   fifoState?: TrackingFifoState;
   mqttConnected?: boolean;
   activeSession: TrackingSession | null;
+  locallyStoppedSessions?: TrackingSession[];
   localSampleCount: number;
   lastSample: TelemetryIngestPayload | null;
   sampleRateHz: number;
@@ -49,6 +52,8 @@ interface TrackControlPanelProps {
     scheduledEndAt?: string;
   }) => void;
   onStopTracking: () => void;
+  onResumeTracking?: (session: TrackingSession) => void;
+  onEndEvent?: (session: TrackingSession) => void;
   onSyncPendingUploads: () => void;
   onResyncAllCached?: () => void;
   onJoinInviteToken: (tokenOrUrl: string) => void;
@@ -57,6 +62,8 @@ interface TrackControlPanelProps {
 }
 
 export function TrackControlPanel({
+  currentUserId,
+  isCurrentUserSuperuser = false,
   activeDevice,
   deviceResolutionNote,
   rateResolutionNote,
@@ -67,6 +74,7 @@ export function TrackControlPanel({
   fifoState,
   mqttConnected = false,
   activeSession,
+  locallyStoppedSessions = [],
   localSampleCount,
   lastSample,
   sampleRateHz,
@@ -74,6 +82,8 @@ export function TrackControlPanel({
   kalmanInterpolationEnabled,
   onStartTracking,
   onStopTracking,
+  onResumeTracking,
+  onEndEvent,
   onSyncPendingUploads,
   onResyncAllCached,
   onJoinInviteToken,
@@ -269,12 +279,77 @@ export function TrackControlPanel({
             </View>
           )}
 
-          <TouchableOpacity style={styles.stopBtn} onPress={onStopTracking}>
-            <Text style={styles.actionText}>Stop Tracking</Text>
-          </TouchableOpacity>
+          <View style={styles.eventActionsRow}>
+            <TouchableOpacity
+              accessibilityLabel="Stop tracking locally"
+              style={[styles.stopLocalBtn, { flex: 1 }]}
+              onPress={onStopTracking}
+            >
+              <Text style={styles.actionText}>Stop</Text>
+            </TouchableOpacity>
+            {(activeSession.ownerUserId === currentUserId ||
+              isCurrentUserSuperuser) &&
+              onEndEvent && (
+                <TouchableOpacity
+                  accessibilityLabel="End event for all participants"
+                  style={[styles.stopBtn, { flex: 1, marginTop: 0 }]}
+                  onPress={() => onEndEvent(activeSession)}
+                >
+                  <Text style={styles.actionText}>End Event</Text>
+                </TouchableOpacity>
+              )}
+          </View>
+          <Text style={styles.helper}>
+            Stop pauses tracking locally on your phone (you can resume until the
+            event ends).
+            {activeSession.ownerUserId === currentUserId || isCurrentUserSuperuser
+              ? ' End Event marks the event complete and notifies all participants.'
+              : ''}
+          </Text>
         </View>
       ) : (
-        <View style={styles.card}>
+        <>
+          {locallyStoppedSessions.length > 0 && (
+            <View style={styles.pausedCard}>
+              <Text style={styles.pausedBadge}>
+                ⏸ STOPPED LOCALLY — EVENT STILL ACTIVE
+              </Text>
+              {locallyStoppedSessions.map((paused) => {
+                const isCreator =
+                  paused.ownerUserId === currentUserId || isCurrentUserSuperuser;
+                return (
+                  <View key={paused.id} style={styles.pausedSessionItem}>
+                    <Text style={styles.sessionTitle}>{paused.locationName}</Text>
+                    <Text style={styles.deviceMeta}>
+                      Activity: {paused.activityType} • Stopped locally until the
+                      event completes
+                    </Text>
+                    <View style={styles.eventActionsRow}>
+                      {onResumeTracking && (
+                        <TouchableOpacity
+                          accessibilityLabel={`Resume tracking ${paused.locationName}`}
+                          style={[styles.startBtn, { flex: 1, marginTop: 0 }]}
+                          onPress={() => onResumeTracking(paused)}
+                        >
+                          <Text style={styles.actionText}>▶ Resume</Text>
+                        </TouchableOpacity>
+                      )}
+                      {isCreator && onEndEvent && (
+                        <TouchableOpacity
+                          accessibilityLabel={`End event ${paused.locationName}`}
+                          style={[styles.stopBtn, { flex: 1, marginTop: 0 }]}
+                          onPress={() => onEndEvent(paused)}
+                        >
+                          <Text style={styles.actionText}>End Event</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  </View>
+                );
+              })}
+            </View>
+          )}
+          <View style={styles.card}>
           <Text style={styles.sectionTitle}>New Tracking Session</Text>
 
           <Text style={styles.label}>Location / Session Name</Text>
@@ -425,6 +500,7 @@ export function TrackControlPanel({
             </Text>
           </TouchableOpacity>
         </View>
+        </>
       )}
 
       {!activeSession && (
@@ -596,6 +672,33 @@ const styles = StyleSheet.create({
     paddingVertical: 15,
     alignItems: 'center',
     marginTop: 4,
+  },
+  stopLocalBtn: {
+    backgroundColor: '#d97706',
+    borderRadius: 12,
+    paddingVertical: 15,
+    alignItems: 'center',
+  },
+  eventActionsRow: {
+    flexDirection: 'row',
+    gap: 10,
+    marginTop: 6,
+  },
+  pausedCard: {
+    backgroundColor: '#1e1b10',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#f59e0b',
+    padding: 14,
+    gap: 10,
+  },
+  pausedBadge: {
+    color: '#fbbf24',
+    fontSize: 12,
+    fontWeight: '800',
+  },
+  pausedSessionItem: {
+    gap: 6,
   },
   actionText: { color: '#ffffff', fontSize: 16, fontWeight: '800' },
   eventBox: {

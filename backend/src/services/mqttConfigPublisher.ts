@@ -1,5 +1,10 @@
 import net from 'node:net';
-import { deviceConfigTopic } from '@tracking/shared';
+import {
+  deviceConfigTopic,
+  sessionStateTopic,
+  type SessionStateMqttMessage,
+  type SessionStateMqttStatus,
+} from '@tracking/shared';
 import {
   encodeMqttConnect,
   encodeMqttDisconnect,
@@ -224,5 +229,64 @@ export class MqttConfigPublisher {
     });
 
     return { published: true, topic };
+  }
+
+  /**
+   * Publishes a session lifecycle state notification to `session/<sessionId>/state`
+   * using **MQTT QoS 0** for low-overhead broadcast to many subscribed mobile clients.
+   *
+   * - On start: `{ sessionId, status: "active", timestamp, timestamp_ms, startedBy, startedByName }`
+   *   (`startedBy: "auto"` when started automatically by schedule).
+   * - On end: `{ sessionId, status: "complete", timestamp, timestamp_ms, endedBy, endedByName }`
+   *   (`endedBy: "auto"` when ended automatically at scheduled end time).
+   */
+  publishSessionState(
+    sessionId: string,
+    opts: {
+      status: SessionStateMqttStatus;
+      timestamp?: string;
+      startedBy?: string;
+      startedByName?: string;
+      endedBy?: string;
+      endedByName?: string;
+    },
+  ): { published: boolean; topic: string; payload: SessionStateMqttMessage } {
+    const topic = sessionStateTopic(sessionId);
+    const tsIso = opts.timestamp ?? new Date().toISOString();
+    const tsMs = Date.parse(tsIso) || Date.now();
+
+    const payload: SessionStateMqttMessage = {
+      sessionId,
+      status: opts.status,
+      timestamp: tsIso,
+      timestamp_ms: tsMs,
+      ...(opts.status === 'active'
+        ? {
+            startedBy: opts.startedBy ?? 'auto',
+            startedByName: opts.startedByName ?? opts.startedBy ?? 'auto',
+          }
+        : {
+            endedBy: opts.endedBy ?? 'auto',
+            endedByName: opts.endedByName ?? opts.endedBy ?? 'auto',
+          }),
+    };
+
+    if (!this.connected || !this.socket || this.socket.destroyed) {
+      this.log?.warn(
+        { topic, status: opts.status },
+        'Mosquitto client not connected; skipping session state publish',
+      );
+      return { published: false, topic, payload };
+    }
+
+    const pkt = encodeMqttPublish({
+      protocolVersion: 4,
+      topic,
+      payload: JSON.stringify(payload),
+      qos: 0,
+      retain: false,
+    });
+    this.socket.write(pkt);
+    return { published: true, topic, payload };
   }
 }

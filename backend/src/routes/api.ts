@@ -693,6 +693,14 @@ export function registerApiRoutes(
       deviceProfileIds: validDeviceProfileIds,
     });
     hub.broadcastSessionStatus(session);
+    if (session.status === 'active') {
+      mqttConfigPublisher.publishSessionState(session.id, {
+        status: 'active',
+        timestamp: session.startedAt,
+        startedBy: user.id,
+        startedByName: user.displayName,
+      });
+    }
     return reply.code(201).send({ session });
   });
 
@@ -704,6 +712,12 @@ export function registerApiRoutes(
     try {
       const session = await tracking.startSession(sessionId, user);
       hub.notifySessionStarted(session, user.id, user.displayName);
+      mqttConfigPublisher.publishSessionState(session.id, {
+        status: 'active',
+        timestamp: session.startedAt,
+        startedBy: user.id,
+        startedByName: user.displayName,
+      });
       return { session };
     } catch (err) {
       return reply.code(403).send({
@@ -720,6 +734,12 @@ export function registerApiRoutes(
     try {
       const session = await tracking.stopSession(sessionId, user);
       hub.notifySessionStopped(session, 'manual', user.displayName);
+      mqttConfigPublisher.publishSessionState(session.id, {
+        status: 'complete',
+        timestamp: session.endedAt ?? new Date().toISOString(),
+        endedBy: user.id,
+        endedByName: user.displayName,
+      });
       return { session };
     } catch (err) {
       return reply.code(403).send({
@@ -744,6 +764,25 @@ export function registerApiRoutes(
     try {
       const session = await tracking.updateSession(sessionId, user, parsed.data);
       hub.broadcastSessionStatus(session);
+      if (parsed.data.status === 'active') {
+        mqttConfigPublisher.publishSessionState(session.id, {
+          status: 'active',
+          timestamp: session.startedAt,
+          startedBy: user.id,
+          startedByName: user.displayName,
+        });
+      } else if (
+        parsed.data.status === 'completed' ||
+        parsed.data.status === 'finished' ||
+        parsed.data.status === 'stopped'
+      ) {
+        mqttConfigPublisher.publishSessionState(session.id, {
+          status: 'complete',
+          timestamp: session.endedAt ?? new Date().toISOString(),
+          endedBy: user.id,
+          endedByName: user.displayName,
+        });
+      }
       return { session };
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to update event';

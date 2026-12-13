@@ -341,7 +341,51 @@ export class TrackingService {
   }
 
   /**
-   * Automatically stops active sessions that have run past their scheduled end time.
+   * Automatically activates scheduled sessions whose scheduled start time has arrived
+   * (and have not already passed their scheduled end time).
+   */
+  async startDueScheduledSessions(): Promise<TrackingSession[]> {
+    const now = new Date();
+    const dueDocs = await this.mongo.collections.sessions
+      .find({
+        status: 'scheduled',
+        scheduledStartAt: { $lte: now },
+        $or: [
+          { scheduledEndAt: { $exists: false } },
+          { scheduledEndAt: { $gt: now } },
+        ],
+      })
+      .toArray();
+
+    if (dueDocs.length === 0) return [];
+
+    const startedSessions: TrackingSession[] = [];
+    for (const doc of dueDocs) {
+      if (!doc._id) continue;
+      const startTime = doc.scheduledStartAt ?? now;
+      await this.mongo.collections.sessions.updateOne(
+        { _id: doc._id, status: 'scheduled' },
+        {
+          $set: {
+            status: 'active',
+            startedAt: startTime,
+            updatedAt: now,
+          },
+        },
+      );
+      startedSessions.push(
+        toSession(
+          { ...doc, status: 'active', startedAt: startTime, updatedAt: now },
+          this.publicWebUrl,
+        ),
+      );
+    }
+    this.batcher.invalidateRoutingCache();
+    return startedSessions;
+  }
+
+  /**
+   * Automatically completes active sessions that have run past their scheduled end time.
    */
   async stopExpiredScheduledSessions(): Promise<TrackingSession[]> {
     const now = new Date();
@@ -362,7 +406,7 @@ export class TrackingService {
         { _id: doc._id, status: 'active' },
         {
           $set: {
-            status: 'finished',
+            status: 'completed',
             endedAt: endTime,
             updatedAt: now,
           },
@@ -370,7 +414,7 @@ export class TrackingService {
       );
       stoppedSessions.push(
         toSession(
-          { ...doc, status: 'finished', endedAt: endTime, updatedAt: now },
+          { ...doc, status: 'completed', endedAt: endTime, updatedAt: now },
           this.publicWebUrl,
         ),
       );
@@ -396,8 +440,7 @@ export class TrackingService {
     }
 
     const now = new Date();
-    const nextStatus: SessionStatus =
-      existing.status === 'completed' ? 'completed' : 'finished';
+    const nextStatus: SessionStatus = 'completed';
     await this.mongo.collections.sessions.updateOne(
       { _id },
       { $set: { status: nextStatus, endedAt: existing.endedAt ?? now, updatedAt: now } },

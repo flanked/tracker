@@ -224,3 +224,42 @@ The Node backend connects to `mosquitto:1883` as an MQTT client and pushes devic
   }
 }
 ```
+
+---
+
+## 6. Session Lifecycle State Broadcasts (Backend → Mobile Clients, QoS 0)
+
+To broadcast event start and completion notifications efficiently to many mobile clients, the backend publishes JSON state messages with **QoS 0** (`retain: false`) to:
+
+- **Topic:** `session/<sessionId>/state`
+- **Subscribers:** Mobile clients connect over WebSocket (`/mqtt`) and subscribe to `session/<sessionId>/state` for all sessions scheduled or active for the **current day**.
+
+### Event Started (`status: "active"`)
+
+Published when a user starts an event (`startedBy` = user ID, `startedByName` = user display name) or when a scheduled event auto-starts (`startedBy: "auto"`):
+
+```json
+{
+  "sessionId": "675100000000000000000002",
+  "status": "active",
+  "timestamp": "2026-12-13T17:00:00.000Z",
+  "timestamp_ms": 1797181200000,
+  "startedBy": "auto",
+  "startedByName": "auto"
+}
+```
+
+### Event Completed (`status: "complete"`)
+
+Published when the creator clicks **End Event** or when a scheduled event reaches its end time (`endedBy: "auto"`):
+
+```json
+{
+  "sessionId": "675100000000000000000002",
+  "status": "complete",
+  "timestamp": "2026-12-13T18:00:00.000Z",
+  "timestamp_ms": 1797184800000,
+  "endedBy": "auto",
+  "endedByName": "auto"
+}
+```
