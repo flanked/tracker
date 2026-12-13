@@ -234,7 +234,7 @@ class WatchKalmanFilter(
             accuracyMeters = estAcc,
             speedMetersPerSec = speed,
             headingDegrees = heading,
-            kalmanFiltered = true,
+            kalmanFiltered = interpolated,
             kalmanInterpolated = interpolated,
             imuFused = imuFused,
         )

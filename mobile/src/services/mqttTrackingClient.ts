@@ -365,8 +365,7 @@ export class MobileMqttTrackingClient {
 
     const isKalman =
       sample.source === 'kf' ||
-      sample.metadata?.kalmanFiltered === true ||
-      sample.metadata?.kalmanInterpolated === true;
+      (!sample.source && sample.metadata?.kalmanInterpolated === true);
     const resolvedSource = isKalman
       ? 'kf'
       : sample.source

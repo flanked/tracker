@@ -67,10 +67,7 @@ function resolveIngestSource(payload: TelemetryIngestPayload): string | undefine
   if (typeof payload.source === 'string' && payload.source.trim()) {
     return payload.source.trim();
   }
-  if (
-    payload.metadata?.kalmanFiltered === true ||
-    payload.metadata?.kalmanInterpolated === true
-  ) {
+  if (payload.metadata?.kalmanInterpolated === true) {
     return 'kf';
   }
   if (payload.sourceType === 'ble_gnss' || payload.sourceType === 'ble_gps') {

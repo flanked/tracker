@@ -152,7 +152,7 @@ class WatchMqttQos1Client {
                 put("ac", (pt.accuracyMeters * 100.0).roundToLong() / 100.0)
             }
             put("sp", (pt.speedMetersPerSec.coerceAtLeast(0.0) * 100.0).roundToLong() / 100.0)
-            put("sr", if (pt.kalmanFiltered || pt.kalmanInterpolated) "kf" else "gps")
+            put("sr", if (pt.kalmanInterpolated) "kf" else "gps")
         }.toString()
 
         val pid = allocatePacketId()

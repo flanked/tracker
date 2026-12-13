@@ -603,7 +603,8 @@ export class GpsKalmanInterpolator {
         output.push(this.buildPayload(fix, t, corrX, corrY, corrAlt, true, true));
       }
 
-      output.push(this.buildPayload(fix, validMs, nextX, nextY, nextAlt, false, true));
+      // Actual 1 Hz GPS measurement anchor at validMs -> tagged 'gps' (not interpolated)
+      output.push(this.buildPayload(fix, validMs, nextX, nextY, nextAlt, false, true, false));
 
       this.stateX = nextX;
       this.stateY = nextY;
@@ -644,7 +645,8 @@ export class GpsKalmanInterpolator {
       output.push(this.buildPayload(fix, t, midX, midY, midAlt, true, false));
     }
 
-    output.push(this.buildPayload(fix, validMs, nextX, nextY, nextAlt, false, false));
+    // Actual 1 Hz GPS measurement anchor at validMs -> tagged 'gps' (not interpolated)
+    output.push(this.buildPayload(fix, validMs, nextX, nextY, nextAlt, false, false, false));
 
     this.stateX = nextX;
     this.stateY = nextY;
