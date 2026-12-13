@@ -1843,6 +1843,380 @@ export function resolveUpstreamTlsPolicy(
   };
 }
 
+export const DEFAULT_SHARE_LINK_EXPIRY_MINUTES = 120; // 2 hours
+export const MIN_SHARE_LINK_EXPIRY_MINUTES = 5;
+export const MAX_SHARE_LINK_EXPIRY_MINUTES = 10080; // 7 days
+export const SPRINT_INTERVAL_SECONDS = 3;
+export const MOVING_SPEED_THRESHOLD_MPS = 0.5;
+
+export interface SessionShareLink {
+  id: string;
+  sessionId: string;
+  token: string;
+  shareUrl: string;
+  createdByUserId: string;
+  createdByDisplayName: string;
+  expiresInMinutes: number;
+  expiresAt: string;
+  createdAt: string;
+  revokedAt?: string;
+  active: boolean;
+}
+
+export interface CreateSessionShareLinkRequest {
+  /** Duration in minutes until link expires (defaults to 120 = 2 hours). */
+  expiresInMinutes?: number;
+}
+
+export interface PublicShareSessionSummary {
+  id: string;
+  ownerUserId: string;
+  ownerDisplayName: string;
+  locationName: string;
+  activityType: ActivityType;
+  visibility: SessionVisibility;
+  status: SessionStatus;
+  sampleRateHz: number;
+  deviceMetadata: ActiveDeviceMetadata;
+  participantIds: string[];
+  scheduledStartAt?: string;
+  scheduledEndAt?: string;
+  startedAt: string;
+  endedAt?: string;
+  updatedAt: string;
+}
+
+export interface PublicShareParticipantSummary {
+  userId: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  isHost: boolean;
+  isAnonymousTracker: boolean;
+  trackerId?: string;
+  deviceName?: string;
+  sourceType?: DeviceSourceType;
+  sampleCount: number;
+  latestRecordedAt?: string;
+  latestLatitude?: number;
+  latestLongitude?: number;
+  latestAltitudeMeters?: number;
+  latestSourceLabel?: string;
+  currentSpeedMps: number;
+  liveSprint3sSpeedMps: number;
+  bestSprint3sSpeedMps: number;
+  distanceMeters: number;
+  movingPaceMps: number;
+  movingDurationSec: number;
+  idleDurationSec: number;
+  totalDurationSec: number;
+  isCurrentlyMoving: boolean;
+}
+
+export interface LeaderboardEntry {
+  rank: number;
+  userId: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  isAnonymousTracker: boolean;
+  trackerId?: string;
+  value: number;
+  unit: string;
+  /** Floating-point metric formatted strictly to 2 decimal places */
+  formattedValue: string;
+}
+
+export interface SessionLeaderboardMetrics {
+  sprintIntervalSeconds: number;
+  movingSpeedThresholdMps: number;
+  fastestSprint3s: LeaderboardEntry[];
+  longestDistance: LeaderboardEntry[];
+  fastestMovingPace: LeaderboardEntry[];
+  participants: Record<string, PublicShareParticipantSummary>;
+}
+
+export interface PublicSessionShareResponse {
+  shareLink: SessionShareLink;
+  session: PublicShareSessionSummary;
+  tracks: SessionParticipantTrack[];
+  serverTime: string;
+}
+
+const MAX_CONTINUOUS_SEGMENT_GAP_SEC = 15;
+const MAX_PLAUSIBLE_SPEED_MPS = 45; // ~162 km/h sanity cap against GPS teleports
+
+function computeSegmentDistanceMeters(
+  prev: PositionHistorySample,
+  curr: PositionHistorySample,
+  dtSec: number,
+): number {
+  if (prev.location?.coordinates && curr.location?.coordinates) {
+    const [pLon, pLat] = prev.location.coordinates;
+    const [cLon, cLat] = curr.location.coordinates;
+    return haversineDistanceMeters(pLat, pLon, cLat, cLon);
+  }
+  if (hasSampleLocalCoords(prev) && hasSampleLocalCoords(curr)) {
+    const dx = curr.x! - prev.x!;
+    const dy = curr.y! - prev.y!;
+    const dz = curr.z! - prev.z!;
+    return Math.hypot(dx, dy, dz);
+  }
+  if (
+    typeof curr.speedMetersPerSec === 'number' &&
+    Number.isFinite(curr.speedMetersPerSec) &&
+    curr.speedMetersPerSec >= 0
+  ) {
+    return curr.speedMetersPerSec * dtSec;
+  }
+  return 0;
+}
+
+/**
+ * Computes gamified leaderboard metrics for all participants in a tracking session:
+ *  1. Fastest Sprint (3-second interval) — peak speed over a sliding 3s window (m/s).
+ *  2. Longest Distance Travelled — cumulative valid distance (m or km).
+ *  3. Fastest Moving Pace — average speed while moving (segments >= 0.5 m/s),
+ *     ignoring stationary/idle periods and signal gaps (m/s).
+ *
+ * Returns Top 3 ranked entries per widget with 2-decimal formatted floating-point strings,
+ * plus full per-participant summary cards.
+ */
+export function computeSessionLeaderboardMetrics(
+  tracks: SessionParticipantTrack[],
+  hostUserId?: string,
+  options?: {
+    sprintIntervalSeconds?: number;
+    movingSpeedThresholdMps?: number;
+    topN?: number;
+  },
+): SessionLeaderboardMetrics {
+  const sprintSec = options?.sprintIntervalSeconds ?? SPRINT_INTERVAL_SECONDS;
+  const sprintMs = sprintSec * 1000;
+  const minSprintWindowMs = Math.max(1000, sprintMs - 500);
+  const maxSprintWindowMs = sprintMs + 3000;
+  const movingThreshold =
+    options?.movingSpeedThresholdMps ?? MOVING_SPEED_THRESHOLD_MPS;
+  const topN = options?.topN ?? 3;
+
+  const participants: Record<string, PublicShareParticipantSummary> = {};
+  const summaryList: PublicShareParticipantSummary[] = [];
+
+  for (const track of tracks) {
+    const samples = track.samples;
+    const n = samples.length;
+    const times = samples.map((s) => new Date(s.recordedAt).getTime());
+
+    let totalDistanceMeters = 0;
+    let movingDistanceMeters = 0;
+    let movingDurationSec = 0;
+    let idleDurationSec = 0;
+    let bestSprint3sSpeedMps = 0;
+    let fallbackMaxSegSpeedMps = 0;
+    let currentSpeedMps = 0;
+    let liveSprint3sSpeedMps = 0;
+
+    // Prefix sums reset on signal gaps (> MAX_CONTINUOUS_SEGMENT_GAP_SEC)
+    const cumDist = new Float64Array(n);
+    const runStart = new Int32Array(n);
+    if (n > 0) {
+      cumDist[0] = 0;
+      runStart[0] = 0;
+    }
+
+    for (let i = 1; i < n; i += 1) {
+      const dtMs = times[i] - times[i - 1];
+      const dtSec = dtMs / 1000;
+      if (dtSec <= 0.005) {
+        cumDist[i] = cumDist[i - 1];
+        runStart[i] = runStart[i - 1];
+        continue;
+      }
+
+      if (dtSec > MAX_CONTINUOUS_SEGMENT_GAP_SEC) {
+        // Large gap treated as idle/paused break between contiguous runs
+        idleDurationSec += dtSec;
+        cumDist[i] = 0;
+        runStart[i] = i;
+        continue;
+      }
+
+      let segDist = computeSegmentDistanceMeters(samples[i - 1], samples[i], dtSec);
+      let segSpeed = segDist / dtSec;
+
+      if (!Number.isFinite(segSpeed) || segSpeed > MAX_PLAUSIBLE_SPEED_MPS) {
+        // Ignore implausible GPS teleport spikes
+        segDist = 0;
+        segSpeed = 0;
+      }
+
+      totalDistanceMeters += segDist;
+      cumDist[i] = cumDist[i - 1] + segDist;
+      runStart[i] = runStart[i - 1];
+
+      if (segSpeed > fallbackMaxSegSpeedMps) {
+        fallbackMaxSegSpeedMps = segSpeed;
+      }
+
+      if (segSpeed >= movingThreshold) {
+        movingDistanceMeters += segDist;
+        movingDurationSec += dtSec;
+      } else {
+        idleDurationSec += dtSec;
+      }
+
+      if (i === n - 1) {
+        currentSpeedMps = segSpeed;
+      }
+    }
+
+    // Two-pointer sliding 3-second sprint window within each contiguous run
+    let left = 0;
+    for (let right = 1; right < n; right += 1) {
+      if (runStart[right] > left) {
+        left = runStart[right];
+      }
+      while (left + 1 < right && times[right] - times[left + 1] >= sprintMs) {
+        left += 1;
+      }
+      const spanMs = times[right] - times[left];
+      if (spanMs >= minSprintWindowMs && spanMs <= maxSprintWindowMs) {
+        const windowDist = cumDist[right] - cumDist[left];
+        const windowSpeed = windowDist / (spanMs / 1000);
+        if (
+          Number.isFinite(windowSpeed) &&
+          windowSpeed <= MAX_PLAUSIBLE_SPEED_MPS &&
+          windowSpeed > bestSprint3sSpeedMps
+        ) {
+          bestSprint3sSpeedMps = windowSpeed;
+        }
+      }
+    }
+
+    // Live trailing 3-second sprint speed at the end of the track
+    if (n >= 2) {
+      const lastIdx = n - 1;
+      const runBegin = runStart[lastIdx];
+      let trailLeft = lastIdx - 1;
+      while (
+        trailLeft > runBegin &&
+        times[lastIdx] - times[trailLeft] < sprintMs
+      ) {
+        trailLeft -= 1;
+      }
+      const trailSpanMs = times[lastIdx] - times[trailLeft];
+      if (trailSpanMs > 50 && trailSpanMs <= maxSprintWindowMs) {
+        const trailSpeed =
+          (cumDist[lastIdx] - cumDist[trailLeft]) / (trailSpanMs / 1000);
+        if (Number.isFinite(trailSpeed) && trailSpeed <= MAX_PLAUSIBLE_SPEED_MPS) {
+          liveSprint3sSpeedMps = trailSpeed;
+        }
+      }
+    }
+
+    if (bestSprint3sSpeedMps === 0 && fallbackMaxSegSpeedMps > 0) {
+      bestSprint3sSpeedMps = fallbackMaxSegSpeedMps;
+    }
+
+    // If single sample with explicit reported speed
+    if (n === 1 && typeof samples[0].speedMetersPerSec === 'number') {
+      const s = Math.max(0, samples[0].speedMetersPerSec);
+      currentSpeedMps = s;
+      bestSprint3sSpeedMps = s;
+      liveSprint3sSpeedMps = s;
+    }
+
+    const movingPaceMps =
+      movingDurationSec > 0 ? movingDistanceMeters / movingDurationSec : 0;
+    const totalDurationSec =
+      n >= 2 ? Math.max(0, (times[n - 1] - times[0]) / 1000) : 0;
+
+    const latest = n > 0 ? samples[n - 1] : undefined;
+    const hasLocal = latest ? hasSampleLocalCoords(latest) : false;
+
+    const summary: PublicShareParticipantSummary = {
+      userId: track.userId,
+      firstName: track.firstName,
+      lastName: track.lastName,
+      displayName: track.displayName,
+      isHost: Boolean(hostUserId && track.userId === hostUserId),
+      isAnonymousTracker: Boolean(track.isAnonymousTracker),
+      trackerId: track.trackerId,
+      deviceName: track.deviceName,
+      sourceType: track.sourceType,
+      sampleCount: n,
+      latestRecordedAt: latest?.recordedAt,
+      latestLatitude: latest?.location?.coordinates?.[1],
+      latestLongitude: latest?.location?.coordinates?.[0],
+      latestAltitudeMeters: latest?.altitudeMeters,
+      latestSourceLabel: latest
+        ? formatPointSourceLabel(latest.source, latest.sourceType, hasLocal)
+        : undefined,
+      currentSpeedMps,
+      liveSprint3sSpeedMps,
+      bestSprint3sSpeedMps,
+      distanceMeters: totalDistanceMeters,
+      movingPaceMps,
+      movingDurationSec,
+      idleDurationSec,
+      totalDurationSec,
+      isCurrentlyMoving: currentSpeedMps >= movingThreshold,
+    };
+
+    participants[track.userId] = summary;
+    summaryList.push(summary);
+  }
+
+  const buildTopEntries = (
+    selector: (p: PublicShareParticipantSummary) => number,
+    unit: string,
+    transform: (val: number) => number = (v) => v,
+  ): LeaderboardEntry[] => {
+    return [...summaryList]
+      .sort((a, b) => {
+        const diff = selector(b) - selector(a);
+        if (Math.abs(diff) > 1e-9) return diff;
+        if (b.sampleCount !== a.sampleCount) return b.sampleCount - a.sampleCount;
+        return a.displayName.localeCompare(b.displayName);
+      })
+      .slice(0, topN)
+      .map((p, idx) => {
+        const val = transform(selector(p));
+        return {
+          rank: idx + 1,
+          userId: p.userId,
+          firstName: p.firstName,
+          lastName: p.lastName,
+          displayName: p.displayName,
+          isAnonymousTracker: p.isAnonymousTracker,
+          trackerId: p.trackerId,
+          value: val,
+          unit,
+          formattedValue: val.toFixed(2),
+        };
+      });
+  };
+
+  const maxDistMeters = summaryList.reduce(
+    (max, p) => Math.max(max, p.distanceMeters),
+    0,
+  );
+  const useKm = maxDistMeters >= 1000;
+
+  return {
+    sprintIntervalSeconds: sprintSec,
+    movingSpeedThresholdMps: movingThreshold,
+    fastestSprint3s: buildTopEntries((p) => p.bestSprint3sSpeedMps, 'm/s'),
+    longestDistance: buildTopEntries(
+      (p) => p.distanceMeters,
+      useKm ? 'km' : 'm',
+      useKm ? (m) => m / 1000 : (m) => m,
+    ),
+    fastestMovingPace: buildTopEntries((p) => p.movingPaceMps, 'm/s'),
+    participants,
+  };
+}
+
 export * from './kalman.js';
 export * from './checksum.js';
 export * from './mqttPayload.js';

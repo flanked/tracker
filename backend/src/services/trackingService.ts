@@ -29,6 +29,7 @@ import {
   type GeoJsonPolygon,
   type NearbyDeviceResult,
   type PositionHistorySample,
+  type PublicShareSessionSummary,
   type ReconcileTelemetryResponse,
   type SessionDetailResponse,
   type SessionFilterScope,
@@ -1058,6 +1059,55 @@ export class TrackingService {
       throw new Error('Forbidden: you do not have access to this session.');
     }
 
+    return this.buildSessionDetailFromDoc(doc, true);
+  }
+
+  /**
+   * Public unauthenticated snapshot used by expiring share links (/share/:token).
+   * Strips private fields such as invitedEmails, inviteToken, and participant emails.
+   */
+  async getPublicSessionSnapshot(sessionId: string): Promise<{
+    session: PublicShareSessionSummary;
+    tracks: SessionParticipantTrack[];
+  }> {
+    if (!ObjectId.isValid(sessionId)) {
+      throw new Error('Invalid session ID.');
+    }
+    const doc = await this.mongo.collections.sessions.findOne({
+      _id: new ObjectId(sessionId),
+    });
+    if (!doc) {
+      throw new Error('Session not found.');
+    }
+    const detail = await this.buildSessionDetailFromDoc(doc, false);
+    const publicSession: PublicShareSessionSummary = {
+      id: detail.session.id,
+      ownerUserId: detail.session.ownerUserId,
+      ownerDisplayName: detail.session.ownerDisplayName,
+      locationName: detail.session.locationName,
+      activityType: detail.session.activityType,
+      visibility: detail.session.visibility,
+      status: detail.session.status,
+      sampleRateHz: detail.session.sampleRateHz,
+      deviceMetadata: detail.session.deviceMetadata,
+      participantIds: detail.session.participantIds,
+      scheduledStartAt: detail.session.scheduledStartAt,
+      scheduledEndAt: detail.session.scheduledEndAt,
+      startedAt: detail.session.startedAt,
+      endedAt: detail.session.endedAt,
+      updatedAt: detail.session.updatedAt,
+    };
+    return {
+      session: publicSession,
+      tracks: detail.tracks,
+    };
+  }
+
+  private async buildSessionDetailFromDoc(
+    doc: SessionDocument,
+    includePrivateEmails: boolean,
+  ): Promise<SessionDetailResponse> {
+    const sessionId = doc._id?.toHexString() ?? '';
     await this.batcher.flush();
 
     const positionDocs = await this.mongo.collections.positions
@@ -1096,7 +1146,12 @@ export class TrackingService {
             ? u.lastName.trim()
             : u.displayName.split(/\s+/).slice(1).join(' ');
         const displayName = formatFullName(firstName, lastName) || u.displayName;
-        return { firstName, lastName, displayName, email: u.email };
+        return {
+          firstName,
+          lastName,
+          displayName,
+          email: includePrivateEmails ? u.email : undefined,
+        };
       }
       const parts = fallbackName.trim().split(/\s+/).filter(Boolean);
       return {

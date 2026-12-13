@@ -1,0 +1,315 @@
+import { useCallback, useEffect, useState } from 'react';
+import {
+  DEFAULT_SHARE_LINK_EXPIRY_MINUTES,
+  type SessionShareLink,
+  type TrackingSession,
+} from '@tracking/shared';
+import { buildLocalShareUrl, webApi } from '../api';
+
+interface ShareLinkModalProps {
+  token: string;
+  session: TrackingSession;
+  onClose: () => void;
+}
+
+const EXPIRY_PRESETS: ReadonlyArray<{ label: string; minutes: number }> = [
+  { label: '30 minutes', minutes: 30 },
+  { label: '1 hour', minutes: 60 },
+  { label: '2 hours (Default)', minutes: DEFAULT_SHARE_LINK_EXPIRY_MINUTES },
+  { label: '4 hours', minutes: 240 },
+  { label: '8 hours', minutes: 480 },
+  { label: '24 hours', minutes: 1440 },
+  { label: '7 days', minutes: 10080 },
+];
+
+export function ShareLinkModal({
+  token,
+  session,
+  onClose,
+}: ShareLinkModalProps) {
+  const [links, setLinks] = useState<SessionShareLink[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [expiryPreset, setExpiryPreset] = useState<string>(
+    String(DEFAULT_SHARE_LINK_EXPIRY_MINUTES),
+  );
+  const [customMinutes, setCustomMinutes] = useState<string>('120');
+  const [latestLink, setLatestLink] = useState<SessionShareLink | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const loadLinks = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await webApi.listSessionShareLinks(token, session.id);
+      setLinks(res.shareLinks);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to load share links',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, [token, session.id]);
+
+  useEffect(() => {
+    void loadLinks();
+  }, [loadLinks]);
+
+  const resolvedMinutes =
+    expiryPreset === 'custom'
+      ? Number.parseInt(customMinutes, 10)
+      : Number.parseInt(expiryPreset, 10);
+
+  const handleGenerate = async () => {
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const mins = Number.isFinite(resolvedMinutes)
+        ? resolvedMinutes
+        : DEFAULT_SHARE_LINK_EXPIRY_MINUTES;
+      const res = await webApi.createSessionShareLink(token, session.id, mins);
+      setLatestLink(res.shareLink);
+      setLinks((prev) => [res.shareLink, ...prev]);
+      const url = buildLocalShareUrl(res.shareLink.token);
+      setFeedback(`Generated public Kiosk share link (${mins} min expiry).`);
+      try {
+        await navigator.clipboard.writeText(url);
+      } catch {
+        // clipboard may be blocked in non-secure context
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to generate share link',
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRevoke = async (linkId: string) => {
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      const res = await webApi.revokeSessionShareLink(token, session.id, linkId);
+      setLinks((prev) =>
+        prev.map((l) => (l.id === linkId ? res.shareLink : l)),
+      );
+      if (latestLink?.id === linkId) {
+        setLatestLink(res.shareLink);
+      }
+      setFeedback('Share link revoked.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to revoke share link',
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyUrl = (shareToken: string) => {
+    const url = buildLocalShareUrl(shareToken);
+    void navigator.clipboard.writeText(url).then(
+      () => setFeedback(`Copied public link: ${url}`),
+      () => setFeedback(`Link ready: ${url}`),
+    );
+  };
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        className="modal-card modal-card-scrollable"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="sidebar-header">
+          <div>
+            <h2>📺 Public Live &amp; Scoreboard Share Link</h2>
+            <div className="muted">
+              {session.locationName} • Accessible by anyone with the link (no login
+              required). Ideal for full-screen tablets, TVs, and projectors.
+            </div>
+          </div>
+          <button type="button" className="btn-secondary" onClick={onClose}>
+            Close
+          </button>
+        </div>
+
+        <div className="modal-scroll-body">
+          {error && <div className="error-box">{error}</div>}
+          {feedback && <div className="success-box">{feedback}</div>}
+
+          <div className="device-profile-card">
+            <strong>Generate New Expiring Public Link</strong>
+            <div className="form-row-2" style={{ marginTop: 6 }}>
+              <label className="field-label">
+                Link Expiration
+                <select
+                  value={expiryPreset}
+                  onChange={(e) => setExpiryPreset(e.target.value)}
+                >
+                  {EXPIRY_PRESETS.map((p) => (
+                    <option key={p.minutes} value={String(p.minutes)}>
+                      {p.label}
+                    </option>
+                  ))}
+                  <option value="custom">Custom duration (minutes)</option>
+                </select>
+              </label>
+
+              {expiryPreset === 'custom' ? (
+                <label className="field-label">
+                  Custom Minutes (5 – 10080)
+                  <input
+                    type="number"
+                    min={5}
+                    max={10080}
+                    value={customMinutes}
+                    onChange={(e) => setCustomMinutes(e.target.value)}
+                  />
+                </label>
+              ) : (
+                <div className="field-label" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={busy}
+                    onClick={() => void handleGenerate()}
+                  >
+                    {busy ? 'Generating...' : '+ Generate Public Share Link'}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            {expiryPreset === 'custom' && (
+              <div style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleGenerate()}
+                >
+                  {busy ? 'Generating...' : '+ Generate Public Share Link'}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {latestLink && latestLink.active && (
+            <div className="dat-reveal-box">
+              <strong>Active Kiosk Share Link Ready</strong>
+              <span className="muted">
+                Expires {new Date(latestLink.expiresAt).toLocaleString()} (
+                {latestLink.expiresInMinutes} min)
+              </span>
+              <input
+                type="text"
+                readOnly
+                value={buildLocalShareUrl(latestLink.token)}
+                onFocus={(e) => e.currentTarget.select()}
+              />
+              <div className="device-profile-actions">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  onClick={() => copyUrl(latestLink.token)}
+                >
+                  Copy Link
+                </button>
+                <a
+                  href={buildLocalShareUrl(latestLink.token)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn-secondary"
+                  style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                >
+                  Open Kiosk View ↗
+                </a>
+              </div>
+            </div>
+          )}
+
+          <div>
+            <h4 style={{ margin: '8px 0 6px' }}>
+              Existing Share Links ({links.length})
+            </h4>
+            {loading && <div className="muted">Loading share links...</div>}
+            {!loading && links.length === 0 && (
+              <div className="muted">
+                No public share links generated yet for this event.
+              </div>
+            )}
+            <div className="social-list">
+              {links.map((link) => {
+                const url = buildLocalShareUrl(link.token);
+                const statusLabel = link.revokedAt
+                  ? 'Revoked'
+                  : link.active
+                    ? 'Active'
+                    : 'Expired';
+                return (
+                  <div key={link.id} className="device-profile-card">
+                    <div className="session-card-top">
+                      <span
+                        className={`pill ${link.active ? 'active' : 'stopped'}`}
+                      >
+                        {statusLabel}
+                      </span>
+                      <span className="muted">
+                        Expires {new Date(link.expiresAt).toLocaleString()}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      readOnly
+                      value={url}
+                      onFocus={(e) => e.currentTarget.select()}
+                    />
+                    <div className="device-profile-actions">
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => copyUrl(link.token)}
+                      >
+                        Copy
+                      </button>
+                      {link.active && (
+                        <>
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn-secondary"
+                            style={{
+                              textDecoration: 'none',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                            }}
+                          >
+                            Open ↗
+                          </a>
+                          <button
+                            type="button"
+                            className="btn-danger-outline"
+                            disabled={busy}
+                            onClick={() => void handleRevoke(link.id)}
+                          >
+                            Revoke
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

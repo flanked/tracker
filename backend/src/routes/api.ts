@@ -16,6 +16,7 @@ import type { AuthService } from '../auth/authService.js';
 import type { MongoTrackingDatabase } from '../db/mongo.js';
 import type { TrackingService } from '../services/trackingService.js';
 import type { DeviceProfileService } from '../services/deviceProfileService.js';
+import type { ShareLinkService } from '../services/shareLinkService.js';
 import type { SocialService } from '../services/socialService.js';
 import { seedSampleSessionsForUser } from '../services/sampleSessions.js';
 import type { RealtimeHub } from '../ws/realtimeHub.js';
@@ -268,6 +269,7 @@ export function registerApiRoutes(
     mongo: MongoTrackingDatabase;
     tracking: TrackingService;
     deviceProfiles: DeviceProfileService;
+    shareLinks: ShareLinkService;
     social: SocialService;
     hub: RealtimeHub;
     mqttConfigPublisher: MqttConfigPublisher;
@@ -279,6 +281,7 @@ export function registerApiRoutes(
     mongo,
     tracking,
     deviceProfiles,
+    shareLinks,
     social,
     hub,
     mqttConfigPublisher,
@@ -1395,8 +1398,171 @@ export function registerApiRoutes(
     },
   );
 
-  app.get('/ws', { websocket: true }, (socket, request) => {
+  // --- Expiring Public Session Share Links (Live Kiosk & Post-Event Scoreboard) ---
+
+  app.post('/api/v1/sessions/:sessionId/share-links', async (request, reply) => {
+    const user = await requireUser(auth, request, reply);
+    if (!user) return;
+    const { sessionId } = request.params as { sessionId: string };
+    const parsed = z
+      .object({
+        expiresInMinutes: z.number().min(5).max(10080).optional(),
+      })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'expiresInMinutes must be between 5 minutes and 10080 minutes (7 days).',
+        issues: parsed.error.issues,
+      });
+    }
+    try {
+      const shareLink = await shareLinks.createShareLink(
+        sessionId,
+        user,
+        parsed.data.expiresInMinutes,
+      );
+      return reply.code(201).send({ shareLink });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to create share link';
+      const code = msg.toLowerCase().includes('not found')
+        ? 404
+        : msg.toLowerCase().includes('forbidden')
+          ? 403
+          : 400;
+      return reply.code(code).send({ error: msg });
+    }
+  });
+
+  app.get('/api/v1/sessions/:sessionId/share-links', async (request, reply) => {
+    const user = await requireUser(auth, request, reply);
+    if (!user) return;
+    const { sessionId } = request.params as { sessionId: string };
+    try {
+      const links = await shareLinks.listShareLinksForSession(sessionId, user);
+      return { shareLinks: links };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to list share links';
+      const code = msg.toLowerCase().includes('not found')
+        ? 404
+        : msg.toLowerCase().includes('forbidden')
+          ? 403
+          : 400;
+      return reply.code(code).send({ error: msg });
+    }
+  });
+
+  app.delete('/api/v1/sessions/:sessionId/share-links/:linkId', async (request, reply) => {
+    const user = await requireUser(auth, request, reply);
+    if (!user) return;
+    const { sessionId, linkId } = request.params as {
+      sessionId: string;
+      linkId: string;
+    };
+    try {
+      const shareLink = await shareLinks.revokeShareLink(sessionId, linkId, user);
+      return { shareLink };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to revoke share link';
+      const code = msg.toLowerCase().includes('not found')
+        ? 404
+        : msg.toLowerCase().includes('forbidden')
+          ? 403
+          : 400;
+      return reply.code(code).send({ error: msg });
+    }
+  });
+
+  /**
+   * Public unauthenticated endpoint for viewing an active/completed session
+   * via an unexpired share link (Kiosk / TV / Tablet / Scoreboard view).
+   */
+  app.get('/api/v1/public/share/:token', async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const resolved = await shareLinks.resolveActiveShareLink(token);
+    if (resolved.status === 'not_found') {
+      return reply.code(404).send({
+        error: 'Share link not found.',
+        reason: 'not_found',
+      });
+    }
+    if (resolved.status === 'revoked') {
+      return reply.code(410).send({
+        error: 'This share link has been revoked by the event creator.',
+        reason: 'revoked',
+        revokedAt: resolved.link.revokedAt,
+      });
+    }
+    if (resolved.status === 'expired') {
+      return reply.code(410).send({
+        error: 'This share link has expired.',
+        reason: 'expired',
+        expiresAt: resolved.link.expiresAt,
+      });
+    }
+
+    try {
+      const snapshot = await tracking.getPublicSessionSnapshot(
+        resolved.link.sessionId,
+      );
+      return {
+        shareLink: resolved.link,
+        session: snapshot.session,
+        tracks: snapshot.tracks,
+        serverTime: new Date().toISOString(),
+      };
+    } catch (err) {
+      return reply.code(404).send({
+        error: err instanceof Error ? err.message : 'Session not found.',
+      });
+    }
+  });
+
+  app.get('/ws', { websocket: true }, async (socket, request) => {
     const url = new URL(request.url, `http://${request.headers.host ?? 'localhost'}`);
+    const shareTokenParam = url.searchParams.get('shareToken');
+
+    // Public read-only Kiosk/Scoreboard WebSocket mode authenticated strictly by an active shareToken
+    if (shareTokenParam) {
+      const resolved = await shareLinks.resolveActiveShareLink(shareTokenParam);
+      if (resolved.status !== 'active') {
+        socket.close(4010, 'Share link expired or invalid');
+        return;
+      }
+      const allowedSessionId = resolved.link.sessionId;
+      const expiresAtMs = new Date(resolved.link.expiresAt).getTime();
+
+      hub.register(socket, undefined);
+      hub.updateSubscription(socket, undefined, undefined, [allowedSessionId]);
+
+      const expiryCheck = setInterval(() => {
+        if (Date.now() >= expiresAtMs) {
+          clearInterval(expiryCheck);
+          try {
+            socket.close(4010, 'Share link expired');
+          } catch {
+            // ignore close error
+          }
+        }
+      }, 15_000);
+
+      socket.on('message', (raw: { toString(): string }) => {
+        try {
+          const msg = JSON.parse(raw.toString()) as WsClientMessage;
+          if (msg.type === 'ping') {
+            hub.send(socket, { type: 'pong', serverTime: new Date().toISOString() });
+          }
+        } catch {
+          // ignore malformed messages on public read-only stream
+        }
+      });
+
+      socket.on('close', () => {
+        clearInterval(expiryCheck);
+        hub.unregister(socket);
+      });
+      return;
+    }
+
     const jwtParam = url.searchParams.get('token');
     const verifiedJwt = jwtParam ? auth.verifyToken(jwtParam) : null;
 

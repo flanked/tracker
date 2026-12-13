@@ -7,6 +7,7 @@ import { AuthService } from './auth/authService.js';
 import { MongoTrackingDatabase } from './db/mongo.js';
 import { TrackingService } from './services/trackingService.js';
 import { DeviceProfileService } from './services/deviceProfileService.js';
+import { ShareLinkService } from './services/shareLinkService.js';
 import { MockEmailInviteService } from './services/emailInviteService.js';
 import { SocialService } from './services/socialService.js';
 import { seedSampleSessionsForUser } from './services/sampleSessions.js';
@@ -122,6 +123,7 @@ async function main(): Promise<void> {
     cacheTtlMs: config.routingCacheTtlMs,
   });
   const deviceProfiles = new DeviceProfileService(mongo);
+  const shareLinks = new ShareLinkService(mongo, config.publicWebUrl);
   const emailInvites = new MockEmailInviteService(app.log);
   const social = new SocialService(mongo, emailInvites, config.publicWebUrl);
   const hub = new RealtimeHub();
@@ -137,6 +139,7 @@ async function main(): Promise<void> {
     mongo,
     tracking,
     deviceProfiles,
+    shareLinks,
     social,
     hub,
     mqttConfigPublisher,

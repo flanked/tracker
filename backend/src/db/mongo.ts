@@ -168,10 +168,23 @@ export interface FriendInviteDocument {
   createdAt: Date;
 }
 
+export interface SessionShareLinkDocument {
+  _id?: ObjectId;
+  sessionId: string;
+  token: string;
+  createdByUserId: string;
+  createdByDisplayName: string;
+  expiresInMinutes: number;
+  expiresAt: Date;
+  revokedAt?: Date;
+  createdAt: Date;
+}
+
 export interface TrackingCollections {
   users: Collection<UserDocument>;
   groups: Collection<UserGroupDocument>;
   sessions: Collection<SessionDocument>;
+  sessionShareLinks: Collection<SessionShareLinkDocument>;
   devices: Collection<DeviceDocument>;
   positions: Collection<PositionDocument>;
   geofences: Collection<GeofenceDocument>;
@@ -196,6 +209,7 @@ export class MongoTrackingDatabase {
       users: this.db.collection<UserDocument>('users'),
       groups: this.db.collection<UserGroupDocument>('groups'),
       sessions: this.db.collection<SessionDocument>('sessions'),
+      sessionShareLinks: this.db.collection<SessionShareLinkDocument>('session_share_links'),
       devices: this.db.collection<DeviceDocument>('devices'),
       positions: this.db.collection<PositionDocument>('positions'),
       geofences: this.db.collection<GeofenceDocument>('geofences'),
@@ -236,6 +250,10 @@ export class MongoTrackingDatabase {
       this.collections.sessions.createIndex({ inviteToken: 1 }, { unique: true, sparse: true }),
       this.collections.sessions.createIndex({ status: 1, visibility: 1 }),
       this.collections.sessions.createIndex({ deviceProfileIds: 1, status: 1, updatedAt: -1 }),
+
+      this.collections.sessionShareLinks.createIndex({ token: 1 }, { unique: true }),
+      this.collections.sessionShareLinks.createIndex({ sessionId: 1, createdAt: -1 }),
+      this.collections.sessionShareLinks.createIndex({ expiresAt: 1 }),
 
       this.collections.devices.createIndex({ lastLocation: '2dsphere' }),
       this.collections.devices.createIndex({ entityId: 1 }),

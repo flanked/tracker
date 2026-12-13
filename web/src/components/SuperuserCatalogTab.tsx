@@ -11,6 +11,7 @@ import {
   type UserProfile,
 } from '@tracking/shared';
 import { buildDeviceMqttTcpUrl, buildDeviceWsUrl, webApi } from '../api';
+import { ShareLinkModal } from './ShareLinkModal';
 
 interface SuperuserCatalogTabProps {
   token: string;
@@ -67,6 +68,7 @@ export function SuperuserCatalogTab({
 
   // --- Selected Session Card Editor State ---
   const [selectedSession, setSelectedSession] = useState<TrackingSession | null>(null);
+  const [shareModalSession, setShareModalSession] = useState<TrackingSession | null>(null);
   const [editLocationName, setEditLocationName] = useState('');
   const [editActivityType, setEditActivityType] = useState<ActivityType>('running');
   const [editVisibility, setEditVisibility] = useState<SessionVisibility>('private');
@@ -640,13 +642,22 @@ export function SuperuserCatalogTab({
             <aside className="superuser-session-inspector">
               <div className="sidebar-header">
                 <h3>Session Card Editor</h3>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => setSelectedSession(null)}
-                >
-                  Close
-                </button>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setShareModalSession(selectedSession)}
+                  >
+                    📺 Share Link
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => setSelectedSession(null)}
+                  >
+                    Close
+                  </button>
+                </div>
               </div>
               <div className="muted">
                 ID: <code>{selectedSession.id}</code>
@@ -1100,6 +1111,14 @@ export function SuperuserCatalogTab({
             </aside>
           )}
         </div>
+      )}
+
+      {shareModalSession && (
+        <ShareLinkModal
+          token={token}
+          session={shareModalSession}
+          onClose={() => setShareModalSession(null)}
+        />
       )}
     </div>
   );

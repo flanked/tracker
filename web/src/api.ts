@@ -14,10 +14,12 @@ import type {
   FollowedUserEventsResponse,
   InviteFriendResponse,
   PositionHistorySample,
+  PublicSessionShareResponse,
   PushDeviceConfigResponse,
   RegisterRequest,
   RevokeDeviceTokenResponse,
   SessionDetailResponse,
+  SessionShareLink,
   SocialUserSummary,
   TrackingSession,
   UpdateDeviceProfileRequest,
@@ -37,6 +39,19 @@ export function buildWsUrl(token: string): string {
   }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+}
+
+export function buildShareWsUrl(shareToken: string): string {
+  const configured = import.meta.env.VITE_WS_URL as string | undefined;
+  if (configured) {
+    return `${configured}?shareToken=${encodeURIComponent(shareToken)}`;
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}/ws?shareToken=${encodeURIComponent(shareToken)}`;
+}
+
+export function buildLocalShareUrl(shareToken: string): string {
+  return `${window.location.origin}/share/${encodeURIComponent(shareToken)}`;
 }
 
 export function buildDeviceWsUrl(): string {
@@ -555,6 +570,81 @@ export const webApi = {
       token,
     );
   },
+
+  createSessionShareLink(
+    token: string,
+    sessionId: string,
+    expiresInMinutes?: number,
+  ): Promise<{ shareLink: SessionShareLink }> {
+    return requestJson<{ shareLink: SessionShareLink }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links`,
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          expiresInMinutes !== undefined ? { expiresInMinutes } : {},
+        ),
+      },
+      token,
+    );
+  },
+
+  listSessionShareLinks(
+    token: string,
+    sessionId: string,
+  ): Promise<{ shareLinks: SessionShareLink[] }> {
+    return requestJson<{ shareLinks: SessionShareLink[] }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links`,
+      {},
+      token,
+    );
+  },
+
+  revokeSessionShareLink(
+    token: string,
+    sessionId: string,
+    linkId: string,
+  ): Promise<{ shareLink: SessionShareLink }> {
+    return requestJson<{ shareLink: SessionShareLink }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links/${encodeURIComponent(linkId)}`,
+      { method: 'DELETE' },
+      token,
+    );
+  },
+
+  async getPublicSharedSession(shareToken: string): Promise<
+    | { ok: true; data: PublicSessionShareResponse }
+    | {
+        ok: false;
+        status: number;
+        error: string;
+        reason?: 'not_found' | 'expired' | 'revoked';
+        expiresAt?: string;
+        revokedAt?: string;
+      }
+  > {
+    const res = await fetch(
+      `${API_BASE}/api/v1/public/share/${encodeURIComponent(shareToken)}`,
+    );
+    const body = (await res.json().catch(() => ({}))) as Partial<
+      PublicSessionShareResponse
+    > & {
+      error?: string;
+      reason?: 'not_found' | 'expired' | 'revoked';
+      expiresAt?: string;
+      revokedAt?: string;
+    };
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: body.error ?? `Unable to open share link (${res.status})`,
+        reason: body.reason,
+        expiresAt: body.expiresAt,
+        revokedAt: body.revokedAt,
+      };
+    }
+    return { ok: true, data: body as PublicSessionShareResponse };
+  },
 };
 
 export interface SessionSocketController {
@@ -663,6 +753,45 @@ export function connectSessionSocket(
         type: 'session:live:unsubscribe',
         sessionId: targetSessionId ?? sessionId,
       });
+    },
+  };
+}
+
+export function connectPublicShareSocket(
+  shareToken: string,
+  sessionId: string,
+  handlers: {
+    onPosition: (sample: PositionHistorySample) => void;
+    onSessionStatus: (session: TrackingSession) => void;
+    onStatusChange: (connected: boolean) => void;
+    onExpired?: () => void;
+  },
+): { disconnect: () => void } {
+  const ws = new WebSocket(buildShareWsUrl(shareToken));
+  ws.onopen = () => {
+    handlers.onStatusChange(true);
+  };
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(String(ev.data)) as WsServerMessage;
+      if (msg.type === 'session:position' && msg.sessionId === sessionId) {
+        handlers.onPosition(msg.data);
+      } else if (msg.type === 'session:status' && msg.data.id === sessionId) {
+        handlers.onSessionStatus(msg.data);
+      }
+    } catch {
+      // Ignore malformed messages
+    }
+  };
+  ws.onclose = (ev) => {
+    handlers.onStatusChange(false);
+    if (ev.code === 4010) {
+      handlers.onExpired?.();
+    }
+  };
+  return {
+    disconnect: () => {
+      ws.close();
     },
   };
 }

@@ -44,8 +44,17 @@ import {
 import { SessionMap } from './components/SessionMap';
 import { SpeedTelemetryCard } from './components/SpeedTelemetryCard';
 import { SuperuserCatalogTab } from './components/SuperuserCatalogTab';
+import { ShareLinkModal } from './components/ShareLinkModal';
+import { PublicShareKioskPage } from './components/PublicShareKioskPage';
 
 const TOKEN_STORAGE_KEY = 'tracking_web_token';
+
+function getShareTokenFromUrl(): string | null {
+  const match = window.location.pathname.match(/^\/share\/([^/]+)/);
+  if (match) return decodeURIComponent(match[1]);
+  const params = new URLSearchParams(window.location.search);
+  return params.get('share');
+}
 
 function getInviteTokenFromUrl(): string | null {
   const match = window.location.pathname.match(/^\/join\/([^/]+)/);
@@ -71,11 +80,22 @@ function getMaxAdultDateIso(): string {
 }
 
 export function App() {
+  const publicShareToken = getShareTokenFromUrl();
+  if (publicShareToken) {
+    return <PublicShareKioskPage shareToken={publicShareToken} />;
+  }
+  return <PortalApp />;
+}
+
+function PortalApp() {
   const [token, setToken] = useState<string | null>(() =>
     localStorage.getItem(TOKEN_STORAGE_KEY),
   );
   const [user, setUser] = useState<UserProfile | null>(null);
   const [mainTab, setMainTab] = useState<'workspace' | 'superuser'>('workspace');
+  const [shareLinkSession, setShareLinkSession] = useState<TrackingSession | null>(
+    null,
+  );
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -2486,6 +2506,17 @@ export function App() {
                       </button>
                     )}
 
+                  {(detail.session.ownerUserId === user.id || isSuperuser(user)) && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      title="Generate an expiring public Kiosk & Scoreboard link"
+                      onClick={() => setShareLinkSession(detail.session)}
+                    >
+                      📺 Share Link
+                    </button>
+                  )}
+
                   {detail.session.inviteUrl && (
                     <button
                       type="button"
@@ -2898,6 +2929,14 @@ export function App() {
           )}
         </main>
       </div>
+      )}
+
+      {shareLinkSession && token && (
+        <ShareLinkModal
+          token={token}
+          session={shareLinkSession}
+          onClose={() => setShareLinkSession(null)}
+        />
       )}
     </div>
   );
