@@ -1,5 +1,9 @@
 import type {
   ActivityType,
+  AdminDeviceProfile,
+  AdminSessionCatalogQuery,
+  AdminSessionCatalogResponse,
+  AdminUserSummary,
   AuthResponse,
   ClaimTrackerResponse,
   CreateDeviceProfileRequest,
@@ -19,6 +23,7 @@ import type {
   UpdateDeviceProfileRequest,
   UpdateProfileRequest,
   UpdateSessionRequest,
+  UserGroupInfo,
   UserProfile,
   WsServerMessage,
 } from '@tracking/shared';
@@ -430,6 +435,122 @@ export const webApi = {
   ): Promise<ClaimTrackerResponse> {
     return requestJson<ClaimTrackerResponse>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/trackers/${encodeURIComponent(trackerId)}/claim`,
+      { method: 'POST', body: JSON.stringify({}) },
+      token,
+    );
+  },
+
+  // --- Superuser Group & Global Catalog Admin APIs ---
+
+  adminSearchSessions(
+    token: string,
+    query: AdminSessionCatalogQuery = {},
+  ): Promise<AdminSessionCatalogResponse> {
+    const params = new URLSearchParams();
+    if (query.name?.trim()) params.set('name', query.name.trim());
+    if (query.creator?.trim()) params.set('creator', query.creator.trim());
+    if (query.startFrom?.trim()) params.set('startFrom', query.startFrom.trim());
+    if (query.startTo?.trim()) params.set('startTo', query.startTo.trim());
+    if (query.status && query.status !== 'all') params.set('status', query.status);
+    if (query.activityType && query.activityType !== 'all') {
+      params.set('activityType', query.activityType);
+    }
+    const qs = params.toString();
+    return requestJson<AdminSessionCatalogResponse>(
+      qs ? `/api/v1/admin/sessions?${qs}` : '/api/v1/admin/sessions',
+      {},
+      token,
+    );
+  },
+
+  adminListUsers(
+    token: string,
+    q?: string,
+  ): Promise<{ users: AdminUserSummary[]; superuserGroup: UserGroupInfo }> {
+    const qs = q?.trim() ? `?q=${encodeURIComponent(q.trim())}` : '';
+    return requestJson<{ users: AdminUserSummary[]; superuserGroup: UserGroupInfo }>(
+      `/api/v1/admin/users${qs}`,
+      {},
+      token,
+    );
+  },
+
+  adminGrantSuperuser(
+    token: string,
+    target: { userId?: string; email?: string },
+  ): Promise<{ user: UserProfile; group: UserGroupInfo }> {
+    return requestJson<{ user: UserProfile; group: UserGroupInfo }>(
+      '/api/v1/admin/groups/superuser/members',
+      {
+        method: 'POST',
+        body: JSON.stringify(target),
+      },
+      token,
+    );
+  },
+
+  adminRevokeSuperuser(
+    token: string,
+    userId: string,
+  ): Promise<{ user: UserProfile; group: UserGroupInfo }> {
+    return requestJson<{ user: UserProfile; group: UserGroupInfo }>(
+      `/api/v1/admin/groups/superuser/members/${encodeURIComponent(userId)}`,
+      { method: 'DELETE' },
+      token,
+    );
+  },
+
+  adminListDeviceProfiles(
+    token: string,
+    userId?: string,
+  ): Promise<{ profiles: AdminDeviceProfile[]; wsPath: string }> {
+    const qs = userId?.trim() ? `?userId=${encodeURIComponent(userId.trim())}` : '';
+    return requestJson<{ profiles: AdminDeviceProfile[]; wsPath: string }>(
+      `/api/v1/admin/device-profiles${qs}`,
+      {},
+      token,
+    );
+  },
+
+  adminCreateDeviceProfileForUser(
+    token: string,
+    userId: string,
+    input: { name: string; description?: string; attachToSessionId?: string },
+  ): Promise<
+    DeviceProfileWithTokenResponse & {
+      targetUser: { id: string; email: string; displayName: string };
+      session?: TrackingSession;
+    }
+  > {
+    return requestJson(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/device-profiles`,
+      {
+        method: 'POST',
+        body: JSON.stringify(input),
+      },
+      token,
+    );
+  },
+
+  adminRegenerateDeviceTokenForUser(
+    token: string,
+    userId: string,
+    profileId: string,
+  ): Promise<DeviceProfileWithTokenResponse> {
+    return requestJson<DeviceProfileWithTokenResponse>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/device-profiles/${encodeURIComponent(profileId)}/regenerate-token`,
+      { method: 'POST', body: JSON.stringify({}) },
+      token,
+    );
+  },
+
+  adminRevokeDeviceTokenForUser(
+    token: string,
+    userId: string,
+    profileId: string,
+  ): Promise<RevokeDeviceTokenResponse> {
+    return requestJson<RevokeDeviceTokenResponse>(
+      `/api/v1/admin/users/${encodeURIComponent(userId)}/device-profiles/${encodeURIComponent(profileId)}/revoke-token`,
       { method: 'POST', body: JSON.stringify({}) },
       token,
     );

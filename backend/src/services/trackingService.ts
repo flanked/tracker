@@ -9,12 +9,15 @@ import {
   getUpcomingSessionsOrdered,
   isAnonymousTrackerUserId,
   isSessionEnded,
+  isSuperuser,
   MAX_LIVE_POSITION_USERS,
   parseAnonymousTrackerId,
   selectPrioritizedLiveParticipants,
   toAnonymousTrackerUserId,
   type ActiveDeviceMetadata,
   type ActivityType,
+  type AdminSessionCatalogQuery,
+  type AdminSessionCatalogResponse,
   type ChecksumVerificationResponse,
   type ClaimTrackerResponse,
   type DeleteSessionResponse,
@@ -307,7 +310,7 @@ export class TrackingService {
     const isOwner = existing.ownerUserId === user.id;
     const isParticipant = existing.participantIds.includes(user.id);
     const isInvited = existing.invitedEmails.includes(user.email.toLowerCase());
-    if (!isOwner && !isParticipant && !isInvited) {
+    if (!isOwner && !isParticipant && !isInvited && !isSuperuser(user)) {
       throw new Error('You do not have permission to start this session.');
     }
     if (isSessionEnded(existing.status)) {
@@ -387,7 +390,7 @@ export class TrackingService {
     }
     const isOwner = existing.ownerUserId === user.id;
     const isParticipant = existing.participantIds.includes(user.id);
-    if (!isOwner && !isParticipant) {
+    if (!isOwner && !isParticipant && !isSuperuser(user)) {
       throw new Error('Only the session creator or a participant can finish this session.');
     }
 
@@ -607,8 +610,8 @@ export class TrackingService {
     if (!existing) {
       throw new Error('Event session not found.');
     }
-    if (existing.ownerUserId !== user.id) {
-      throw new Error('Only the event creator can edit this event.');
+    if (existing.ownerUserId !== user.id && !isSuperuser(user)) {
+      throw new Error('Only the event creator or a superuser can edit this event.');
     }
 
     const locationName = input.locationName.trim();
@@ -657,9 +660,46 @@ export class TrackingService {
       updatedAt: now,
     };
 
+    if (input.visibility !== undefined) {
+      setFields.visibility = input.visibility;
+      if (input.visibility === 'public_event' && !existing.inviteToken) {
+        setFields.inviteToken = crypto.randomBytes(12).toString('base64url');
+      }
+    }
+    if (input.inviteOnly !== undefined) {
+      setFields.inviteOnly = Boolean(input.inviteOnly);
+    }
+    if (input.status !== undefined) {
+      setFields.status = input.status;
+    }
+    if (input.sampleRateHz !== undefined) {
+      setFields.sampleRateHz = clampSampleRateHz(input.sampleRateHz);
+    }
+    if (input.startedAt !== undefined) {
+      const parsedStarted = new Date(input.startedAt);
+      if (Number.isNaN(parsedStarted.getTime())) {
+        throw new Error('Invalid start time.');
+      }
+      setFields.startedAt = parsedStarted;
+    }
+    if (input.endedAt === null) {
+      unsetFields.endedAt = '';
+    } else if (input.endedAt !== undefined) {
+      const parsedEnded = new Date(input.endedAt);
+      if (Number.isNaN(parsedEnded.getTime())) {
+        throw new Error('Invalid end time.');
+      }
+      setFields.endedAt = parsedEnded;
+    }
+    if (input.deviceProfileIds !== undefined) {
+      setFields.deviceProfileIds = Array.from(
+        new Set(input.deviceProfileIds.map((id) => id.trim()).filter(Boolean)),
+      );
+    }
+
     if (nextScheduledStart) {
       setFields.scheduledStartAt = nextScheduledStart;
-      if (existing.status === 'scheduled') {
+      if ((input.status ?? existing.status) === 'scheduled' && input.startedAt === undefined) {
         setFields.startedAt = nextScheduledStart;
       }
     }
@@ -683,6 +723,80 @@ export class TrackingService {
   }
 
   /**
+   * Superuser catalog search across ALL event sessions in the system,
+   * searchable by event name, creator (display name / email / UID), start time range,
+   * status, and activity type.
+   */
+  async searchAllSessionsForSuperuser(
+    query: AdminSessionCatalogQuery,
+  ): Promise<AdminSessionCatalogResponse> {
+    const andClauses: Array<Record<string, unknown>> = [];
+
+    const name = query.name?.trim();
+    if (name) {
+      const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      andClauses.push({ locationName: { $regex: escaped, $options: 'i' } });
+    }
+
+    const creator = query.creator?.trim();
+    if (creator) {
+      const escaped = creator.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = { $regex: escaped, $options: 'i' };
+      andClauses.push({
+        $or: [
+          { ownerDisplayName: regex },
+          { ownerEmail: regex },
+          { ownerUserId: creator },
+        ],
+      });
+    }
+
+    if (query.status && query.status !== 'all') {
+      andClauses.push({ status: query.status });
+    }
+
+    if (query.activityType && query.activityType !== 'all') {
+      andClauses.push({ activityType: query.activityType });
+    }
+
+    const startFrom = query.startFrom?.trim() ? new Date(query.startFrom.trim()) : null;
+    const startTo = query.startTo?.trim() ? new Date(query.startTo.trim()) : null;
+    if (startFrom && !Number.isNaN(startFrom.getTime())) {
+      andClauses.push({
+        $or: [
+          { scheduledStartAt: { $gte: startFrom } },
+          { scheduledStartAt: { $exists: false }, startedAt: { $gte: startFrom } },
+          { startedAt: { $gte: startFrom } },
+        ],
+      });
+    }
+    if (startTo && !Number.isNaN(startTo.getTime())) {
+      andClauses.push({
+        $or: [
+          { scheduledStartAt: { $lte: startTo } },
+          { scheduledStartAt: { $exists: false }, startedAt: { $lte: startTo } },
+          { startedAt: { $lte: startTo } },
+        ],
+      });
+    }
+
+    const filter = andClauses.length > 0 ? { $and: andClauses } : {};
+    const [docs, total] = await Promise.all([
+      this.mongo.collections.sessions
+        .find(filter)
+        .sort({ startedAt: -1 })
+        .limit(250)
+        .toArray(),
+      this.mongo.collections.sessions.countDocuments(filter),
+    ]);
+
+    return {
+      sessions: docs.map((d) => toSession(d, this.publicWebUrl)),
+      total,
+    };
+  }
+
+  /**
    * Permanently deletes an event and ALL associated tracking data across all users.
    * Only the event creator may delete the event.
    */
@@ -702,8 +816,8 @@ export class TrackingService {
     if (!existing) {
       throw new Error('Event session not found.');
     }
-    if (existing.ownerUserId !== user.id) {
-      throw new Error('Only the event creator can delete this event.');
+    if (existing.ownerUserId !== user.id && !isSuperuser(user)) {
+      throw new Error('Only the event creator or a superuser can delete this event.');
     }
 
     const [positionsDelete] = await Promise.all([
@@ -739,8 +853,8 @@ export class TrackingService {
     const _id = new ObjectId(sessionId);
     const existing = await this.mongo.collections.sessions.findOne({ _id });
     if (!existing) throw new Error('Event session not found.');
-    if (existing.ownerUserId !== user.id) {
-      throw new Error('Only the event creator can send invitations.');
+    if (existing.ownerUserId !== user.id && !isSuperuser(user)) {
+      throw new Error('Only the event creator or a superuser can send invitations.');
     }
 
     const normalized = emails
@@ -934,6 +1048,7 @@ export class TrackingService {
       doc.participantIds.some((pid) => followingSet.has(pid));
 
     const canAccess =
+      isSuperuser(user) ||
       doc.ownerUserId === user.id ||
       doc.participantIds.includes(user.id) ||
       doc.invitedEmails.includes(user.email.toLowerCase()) ||
@@ -1164,17 +1279,19 @@ export class TrackingService {
       throw new Error('Session not found.');
     }
     const isAllowed =
-      session.ownerUserId === user.id || session.participantIds.includes(user.id);
+      isSuperuser(user) ||
+      session.ownerUserId === user.id ||
+      session.participantIds.includes(user.id);
     if (!isAllowed) {
       throw new Error('Only the session creator or a participant can attach devices to this session.');
     }
 
-    const ownedProfile = await this.mongo.collections.deviceProfiles.findOne({
-      _id: new ObjectId(deviceProfileId),
-      userId: user.id,
-    });
+    const profileFilter = isSuperuser(user)
+      ? { _id: new ObjectId(deviceProfileId) }
+      : { _id: new ObjectId(deviceProfileId), userId: user.id };
+    const ownedProfile = await this.mongo.collections.deviceProfiles.findOne(profileFilter);
     if (!ownedProfile) {
-      throw new Error('Device profile not found for your account.');
+      throw new Error('Device profile not found.');
     }
 
     const now = new Date();
@@ -1208,7 +1325,9 @@ export class TrackingService {
       throw new Error('Session not found.');
     }
     const isAllowed =
-      session.ownerUserId === user.id || session.participantIds.includes(user.id);
+      isSuperuser(user) ||
+      session.ownerUserId === user.id ||
+      session.participantIds.includes(user.id);
     if (!isAllowed) {
       throw new Error('Only the session creator or a participant can detach devices from this session.');
     }
@@ -1632,6 +1751,7 @@ export class TrackingService {
       followingSet.has(doc.ownerUserId) ||
       doc.participantIds.some((pid) => followingSet.has(pid));
     const canAccess =
+      isSuperuser(user) ||
       doc.ownerUserId === user.id ||
       doc.participantIds.includes(user.id) ||
       doc.invitedEmails.includes(user.email.toLowerCase()) ||

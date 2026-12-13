@@ -117,6 +117,7 @@ async function ensureSampleTeammateUser(
       preferredTrackingDevice: existing.preferredTrackingDevice ?? 'auto',
       preferredUpdateRate: existing.preferredUpdateRate ?? 'auto',
       autoStartStopEvents: Boolean(existing.autoStartStopEvents),
+      groups: Array.isArray(existing.groups) ? existing.groups : [],
       createdAt: existing.createdAt.toISOString(),
     };
   }
@@ -152,6 +153,7 @@ async function ensureSampleTeammateUser(
     preferredTrackingDevice: 'auto',
     preferredUpdateRate: 'auto',
     autoStartStopEvents: false,
+    groups: [],
     createdAt: now.toISOString(),
   };
 }

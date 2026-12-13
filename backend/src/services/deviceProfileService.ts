@@ -3,6 +3,7 @@ import { ObjectId } from 'mongodb';
 import {
   deviceConfigTopic,
   deviceTrackingTopic,
+  type AdminDeviceProfile,
   type CreateDeviceProfileRequest,
   type DeviceProfile,
   type DeviceProfileWithTokenResponse,
@@ -57,6 +58,43 @@ export class DeviceProfileService {
       .sort({ createdAt: -1 })
       .toArray();
     return docs.map(toDeviceProfile);
+  }
+
+  async listAllProfilesWithOwners(filterUserId?: string): Promise<AdminDeviceProfile[]> {
+    const query = filterUserId?.trim() ? { userId: filterUserId.trim() } : {};
+    const docs = await this.mongo.collections.deviceProfiles
+      .find(query)
+      .sort({ createdAt: -1 })
+      .limit(500)
+      .toArray();
+
+    const ownerObjIds = Array.from(
+      new Set(docs.map((d) => d.userId).filter((id) => ObjectId.isValid(id))),
+    ).map((id) => new ObjectId(id));
+    const owners = ownerObjIds.length
+      ? await this.mongo.collections.users
+          .find({ _id: { $in: ownerObjIds } })
+          .toArray()
+      : [];
+    const ownerMap = new Map(owners.map((u) => [u._id?.toHexString() ?? '', u]));
+
+    return docs.map((doc) => {
+      const base = toDeviceProfile(doc);
+      const owner = ownerMap.get(doc.userId);
+      return {
+        ...base,
+        ownerEmail: owner?.email,
+        ownerDisplayName: owner?.displayName,
+      };
+    });
+  }
+
+  async getProfileById(profileId: string): Promise<DeviceProfile | null> {
+    if (!ObjectId.isValid(profileId)) return null;
+    const doc = await this.mongo.collections.deviceProfiles.findOne({
+      _id: new ObjectId(profileId),
+    });
+    return doc ? toDeviceProfile(doc) : null;
   }
 
   async createProfile(

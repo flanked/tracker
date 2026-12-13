@@ -140,6 +140,11 @@ export const PREFERRED_UPDATE_RATE_OPTIONS: ReadonlyArray<{
 ];
 
 export const MINIMUM_USER_AGE_YEARS = 18;
+export const SUPERUSER_GROUP = 'superuser' as const;
+
+export function isSuperuser(user?: { groups?: string[] } | null): boolean {
+  return Boolean(user?.groups?.includes(SUPERUSER_GROUP));
+}
 
 export type SessionVisibility = 'private' | 'public_event';
 export type SessionStatus = 'scheduled' | 'active' | 'finished' | 'completed' | 'stopped';
@@ -207,7 +212,48 @@ export interface UserProfile {
   preferredTrackingDevice: PreferredTrackingDevice;
   preferredUpdateRate: PreferredUpdateRate;
   autoStartStopEvents: boolean;
+  /** Group assignments (e.g. `['superuser']`) */
+  groups: string[];
   createdAt: string;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  groups: string[];
+  isSuperuser: boolean;
+  deviceProfileCount: number;
+  createdAt: string;
+}
+
+export interface UserGroupInfo {
+  id: string;
+  name: string;
+  description: string;
+  memberUserIds: string[];
+  updatedAt: string;
+}
+
+export interface AdminDeviceProfile extends DeviceProfile {
+  ownerEmail?: string;
+  ownerDisplayName?: string;
+}
+
+export interface AdminSessionCatalogQuery {
+  name?: string;
+  creator?: string;
+  startFrom?: string;
+  startTo?: string;
+  status?: SessionStatus | 'all';
+  activityType?: ActivityType | 'all';
+}
+
+export interface AdminSessionCatalogResponse {
+  sessions: TrackingSession[];
+  total: number;
 }
 
 export interface RegisterRequest {
@@ -341,8 +387,14 @@ export interface ClaimTrackerResponse {
 export interface UpdateSessionRequest {
   locationName: string;
   activityType: ActivityType;
+  visibility?: SessionVisibility;
+  inviteOnly?: boolean;
+  status?: SessionStatus;
+  sampleRateHz?: number;
   scheduledStartAt?: string | null;
   scheduledEndAt?: string | null;
+  startedAt?: string;
+  endedAt?: string | null;
   deviceProfileIds?: string[];
 }
 

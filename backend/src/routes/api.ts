@@ -2,9 +2,12 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import {
   isAtLeastAge,
+  isSuperuser,
   isValidPolygonRing,
   MINIMUM_USER_AGE_YEARS,
   parseDateOfBirth,
+  type ActivityType,
+  type SessionStatus,
   type UserProfile,
   type WsClientMessage,
 } from '@tracking/shared';
@@ -169,8 +172,15 @@ const createSessionSchema = z.object({
 const updateSessionSchema = z.object({
   locationName: z.string().trim().min(1, 'Event name is required.').max(160),
   activityType: activityTypeEnum,
+  visibility: z.enum(['private', 'public_event']).optional(),
+  inviteOnly: z.boolean().optional(),
+  status: z.enum(['scheduled', 'active', 'finished', 'completed', 'stopped']).optional(),
+  sampleRateHz: z.number().min(0.1).max(10).optional(),
   scheduledStartAt: z.string().datetime().nullable().optional(),
   scheduledEndAt: z.string().datetime().nullable().optional(),
+  startedAt: z.string().datetime().optional(),
+  endedAt: z.string().datetime().nullable().optional(),
+  deviceProfileIds: z.array(z.string().min(1).max(128)).optional(),
 });
 
 const polygonSchema = z.object({
@@ -229,6 +239,22 @@ async function requireUser(
   const user = await auth.getUserById(payload.sub);
   if (!user) {
     void reply.code(401).send({ error: 'User account not found' });
+    return null;
+  }
+  return user;
+}
+
+async function requireSuperuser(
+  auth: AuthService,
+  request: FastifyRequest,
+  reply: FastifyReply,
+): Promise<UserProfile | null> {
+  const user = await requireUser(auth, request, reply);
+  if (!user) return null;
+  if (!isSuperuser(user)) {
+    void reply.code(403).send({
+      error: 'Forbidden: superuser group privilege is required.',
+    });
     return null;
   }
   return user;
@@ -557,9 +583,12 @@ export function registerApiRoutes(
         parsed.data.deviceProfileId,
         user,
       );
+      const attachedProfile = await deviceProfiles.getProfileById(
+        parsed.data.deviceProfileId,
+      );
       void mqttConfigPublisher.publishDeviceConfig(parsed.data.deviceProfileId, {
         event: 'session_attached',
-        userId: user.id,
+        userId: attachedProfile?.userId ?? user.id,
         sessionId: session.id,
         locationName: session.locationName,
         startedAt: session.startedAt,
@@ -1164,6 +1193,207 @@ export function registerApiRoutes(
     const geofences = await tracking.listGeofences();
     return { geofences };
   });
+
+  // --- Superuser Group & Global Admin Catalog Endpoints ---
+
+  app.get('/api/v1/admin/sessions', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+
+    const q = request.query as {
+      name?: string;
+      creator?: string;
+      startFrom?: string;
+      startTo?: string;
+      status?: string;
+      activityType?: string;
+    };
+    const result = await tracking.searchAllSessionsForSuperuser({
+      name: q.name,
+      creator: q.creator,
+      startFrom: q.startFrom,
+      startTo: q.startTo,
+      status: (q.status as SessionStatus | 'all' | undefined) ?? 'all',
+      activityType: (q.activityType as ActivityType | 'all' | undefined) ?? 'all',
+    });
+    return result;
+  });
+
+  app.get('/api/v1/admin/users', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+    const { q } = request.query as { q?: string };
+    const [users, superuserGroup] = await Promise.all([
+      auth.listUsersForAdmin(q),
+      auth.getSuperuserGroupInfo(),
+    ]);
+    return { users, superuserGroup };
+  });
+
+  app.get('/api/v1/admin/groups/superuser', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+    const group = await auth.getSuperuserGroupInfo();
+    return { group };
+  });
+
+  app.post('/api/v1/admin/groups/superuser/members', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+    const schema = z
+      .object({
+        userId: z.string().trim().min(1).optional(),
+        email: z.string().trim().email().optional(),
+      })
+      .refine((v) => Boolean(v.userId || v.email), {
+        message: 'Provide either userId or email to grant superuser privilege.',
+      });
+    const parsed = schema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid request' });
+    }
+    try {
+      const result = await auth.grantSuperuserGroup(parsed.data);
+      return result;
+    } catch (err) {
+      return reply.code(404).send({
+        error: err instanceof Error ? err.message : 'Unable to grant superuser privilege',
+      });
+    }
+  });
+
+  app.delete('/api/v1/admin/groups/superuser/members/:userId', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+    const { userId } = request.params as { userId: string };
+    try {
+      const result = await auth.revokeSuperuserGroup(userId, admin.id);
+      return result;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to revoke superuser privilege';
+      return reply.code(message.includes('not found') ? 404 : 400).send({ error: message });
+    }
+  });
+
+  app.get('/api/v1/admin/device-profiles', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+    const { userId } = request.query as { userId?: string };
+    const profiles = await deviceProfiles.listAllProfilesWithOwners(userId);
+    return { profiles, wsPath: '/mqtt' };
+  });
+
+  app.post('/api/v1/admin/users/:userId/device-profiles', async (request, reply) => {
+    const admin = await requireSuperuser(auth, request, reply);
+    if (!admin) return;
+    const { userId } = request.params as { userId: string };
+    const targetUser = await auth.getUserById(userId);
+    if (!targetUser) {
+      return reply.code(404).send({ error: 'Target user not found.' });
+    }
+
+    const schema = z.object({
+      name: z.string().trim().min(1, 'Device name is required.').max(120),
+      description: z.string().max(400).optional(),
+      attachToSessionId: z.string().trim().optional(),
+    });
+    const parsed = schema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: parsed.error.issues[0]?.message ?? 'Invalid device profile' });
+    }
+
+    try {
+      const created = await deviceProfiles.createProfile(targetUser.id, {
+        name: parsed.data.name,
+        description: parsed.data.description,
+      });
+
+      mqttConfigPublisher.publishDeviceConfig(created.profile.id, {
+        event: 'device_profile_created',
+        userId: targetUser.id,
+        name: created.profile.name,
+        active: true,
+        trackingTopic: created.profile.trackingTopic,
+        createdBySuperuserId: admin.id,
+      });
+
+      let attachedSession = undefined;
+      if (parsed.data.attachToSessionId) {
+        attachedSession = await tracking.attachDeviceProfileToSession(
+          parsed.data.attachToSessionId,
+          created.profile.id,
+          admin,
+        );
+        mqttConfigPublisher.publishDeviceConfig(created.profile.id, {
+          event: 'session_attached',
+          sessionId: attachedSession.id,
+          sessionName: attachedSession.locationName,
+          trackingTopic: created.profile.trackingTopic,
+        });
+      }
+
+      return reply.code(201).send({
+        profile: created.profile,
+        deviceAccessToken: created.deviceAccessToken,
+        targetUser: {
+          id: targetUser.id,
+          email: targetUser.email,
+          displayName: targetUser.displayName,
+        },
+        ...(attachedSession ? { session: attachedSession } : {}),
+      });
+    } catch (err) {
+      return reply.code(400).send({
+        error: err instanceof Error ? err.message : 'Unable to create device profile for user',
+      });
+    }
+  });
+
+  app.post(
+    '/api/v1/admin/users/:userId/device-profiles/:profileId/regenerate-token',
+    async (request, reply) => {
+      const admin = await requireSuperuser(auth, request, reply);
+      if (!admin) return;
+      const { userId, profileId } = request.params as { userId: string; profileId: string };
+      try {
+        const result = await deviceProfiles.regenerateToken(userId, profileId);
+        mqttConfigPublisher.publishDeviceConfig(profileId, {
+          event: 'token_regenerated',
+          userId,
+          active: true,
+          regeneratedBySuperuserId: admin.id,
+        });
+        return result;
+      } catch (err) {
+        return reply.code(404).send({
+          error: err instanceof Error ? err.message : 'Unable to regenerate device token',
+        });
+      }
+    },
+  );
+
+  app.post(
+    '/api/v1/admin/users/:userId/device-profiles/:profileId/revoke-token',
+    async (request, reply) => {
+      const admin = await requireSuperuser(auth, request, reply);
+      if (!admin) return;
+      const { userId, profileId } = request.params as { userId: string; profileId: string };
+      try {
+        const result = await deviceProfiles.revokeToken(userId, profileId);
+        mqttConfigPublisher.publishDeviceConfig(profileId, {
+          event: 'token_revoked',
+          userId,
+          active: false,
+          revokedBySuperuserId: admin.id,
+        });
+        return result;
+      } catch (err) {
+        return reply.code(404).send({
+          error: err instanceof Error ? err.message : 'Unable to revoke device token',
+        });
+      }
+    },
+  );
 
   app.get('/ws', { websocket: true }, (socket, request) => {
     const url = new URL(request.url, `http://${request.headers.host ?? 'localhost'}`);

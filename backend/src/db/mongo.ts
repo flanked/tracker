@@ -27,9 +27,19 @@ export interface UserDocument {
   preferredTrackingDevice?: PreferredTrackingDevice;
   preferredUpdateRate?: PreferredUpdateRate;
   autoStartStopEvents?: boolean;
+  groups?: string[];
   passwordHash: string;
   createdAt: Date;
   updatedAt?: Date;
+}
+
+export interface UserGroupDocument {
+  _id: string; // canonical group ID, e.g. 'superuser'
+  name: string;
+  description: string;
+  memberUserIds: string[];
+  createdAt: Date;
+  updatedAt: Date;
 }
 
 export interface SessionDocument {
@@ -160,6 +170,7 @@ export interface FriendInviteDocument {
 
 export interface TrackingCollections {
   users: Collection<UserDocument>;
+  groups: Collection<UserGroupDocument>;
   sessions: Collection<SessionDocument>;
   devices: Collection<DeviceDocument>;
   positions: Collection<PositionDocument>;
@@ -183,6 +194,7 @@ export class MongoTrackingDatabase {
     this.db = this.client.db(dbName);
     this.collections = {
       users: this.db.collection<UserDocument>('users'),
+      groups: this.db.collection<UserGroupDocument>('groups'),
       sessions: this.db.collection<SessionDocument>('sessions'),
       devices: this.db.collection<DeviceDocument>('devices'),
       positions: this.db.collection<PositionDocument>('positions'),
@@ -213,6 +225,8 @@ export class MongoTrackingDatabase {
   private async ensureGisIndexes(): Promise<void> {
     await Promise.all([
       this.collections.users.createIndex({ email: 1 }, { unique: true }),
+      this.collections.users.createIndex({ groups: 1 }),
+      this.collections.groups.createIndex({ memberUserIds: 1 }),
 
       this.collections.sessions.createIndex({ ownerUserId: 1, startedAt: -1 }),
       this.collections.sessions.createIndex({ participantIds: 1, startedAt: -1 }),

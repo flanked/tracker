@@ -7,12 +7,15 @@ import {
   normalizeGender,
   normalizePreferredTrackingDevice,
   normalizePreferredUpdateRate,
+  SUPERUSER_GROUP,
+  type AdminUserSummary,
   type AuthResponse,
   type PreferredTrackingDevice,
   type PreferredUpdateRate,
   type RegisterRequest,
   type UpdateProfileRequest,
   type UserGender,
+  type UserGroupInfo,
   type UserProfile,
 } from '@tracking/shared';
 import type { MongoTrackingDatabase, UserDocument } from '../db/mongo.js';
@@ -90,15 +93,216 @@ function toUserProfile(doc: UserDocument): UserProfile {
     preferredTrackingDevice,
     preferredUpdateRate,
     autoStartStopEvents: Boolean(doc.autoStartStopEvents),
+    groups: Array.isArray(doc.groups) ? doc.groups : [],
     createdAt: doc.createdAt.toISOString(),
   };
 }
 
 export class AuthService {
+  private readonly superuserEmailSet: Set<string>;
+
   constructor(
     private readonly mongo: MongoTrackingDatabase,
     private readonly authSecret: string,
-  ) {}
+    superuserEmails: string[] = ['nate@test.internal'],
+  ) {
+    this.superuserEmailSet = new Set(
+      superuserEmails.map((e) => e.trim().toLowerCase()).filter(Boolean),
+    );
+  }
+
+  /**
+   * Ensures the `superuser` group document exists in MongoDB and that every user
+   * configured in `SUPERUSER_EMAILS` (default `nate@test.internal`) is assigned to it.
+   */
+  async ensureSuperuserGroup(): Promise<UserGroupInfo> {
+    const now = new Date();
+    await this.mongo.collections.groups.updateOne(
+      { _id: SUPERUSER_GROUP },
+      {
+        $setOnInsert: {
+          name: SUPERUSER_GROUP,
+          description:
+            'System Superusers with global session catalog, editing, device/token delegation, and group privileges',
+          memberUserIds: [],
+          createdAt: now,
+        },
+        $set: { updatedAt: now },
+      },
+      { upsert: true },
+    );
+
+    const envEmails = Array.from(this.superuserEmailSet);
+    if (envEmails.length > 0) {
+      const envUsers = await this.mongo.collections.users
+        .find({ email: { $in: envEmails } })
+        .toArray();
+      const envUserIds = envUsers
+        .map((u) => u._id?.toHexString())
+        .filter((id): id is string => Boolean(id));
+      if (envUserIds.length > 0) {
+        await Promise.all([
+          this.mongo.collections.users.updateMany(
+            { email: { $in: envEmails } },
+            { $addToSet: { groups: SUPERUSER_GROUP }, $set: { updatedAt: now } },
+          ),
+          this.mongo.collections.groups.updateOne(
+            { _id: SUPERUSER_GROUP },
+            {
+              $addToSet: { memberUserIds: { $each: envUserIds } },
+              $set: { updatedAt: now },
+            },
+          ),
+        ]);
+      }
+    }
+
+    return this.getSuperuserGroupInfo();
+  }
+
+  async getSuperuserGroupInfo(): Promise<UserGroupInfo> {
+    const doc = await this.mongo.collections.groups.findOne({ _id: SUPERUSER_GROUP });
+    if (!doc) {
+      return {
+        id: SUPERUSER_GROUP,
+        name: SUPERUSER_GROUP,
+        description: 'System Superusers',
+        memberUserIds: [],
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    return {
+      id: doc._id,
+      name: doc.name,
+      description: doc.description,
+      memberUserIds: doc.memberUserIds ?? [],
+      updatedAt: doc.updatedAt.toISOString(),
+    };
+  }
+
+  async grantSuperuserGroup(target: {
+    userId?: string;
+    email?: string;
+  }): Promise<{ user: UserProfile; group: UserGroupInfo }> {
+    let userDoc: UserDocument | null = null;
+    if (target.userId && ObjectId.isValid(target.userId)) {
+      userDoc = await this.mongo.collections.users.findOne({
+        _id: new ObjectId(target.userId),
+      });
+    } else if (target.email?.trim()) {
+      userDoc = await this.mongo.collections.users.findOne({
+        email: target.email.trim().toLowerCase(),
+      });
+    }
+    if (!userDoc || !userDoc._id) {
+      throw new Error('Target user not found.');
+    }
+
+    const targetId = userDoc._id.toHexString();
+    const now = new Date();
+    const [updatedUser] = await Promise.all([
+      this.mongo.collections.users.findOneAndUpdate(
+        { _id: userDoc._id },
+        { $addToSet: { groups: SUPERUSER_GROUP }, $set: { updatedAt: now } },
+        { returnDocument: 'after' },
+      ),
+      this.mongo.collections.groups.updateOne(
+        { _id: SUPERUSER_GROUP },
+        {
+          $setOnInsert: {
+            name: SUPERUSER_GROUP,
+            description: 'System Superusers',
+            createdAt: now,
+          },
+          $addToSet: { memberUserIds: targetId },
+          $set: { updatedAt: now },
+        },
+        { upsert: true },
+      ),
+    ]);
+
+    if (!updatedUser) throw new Error('Failed to update target user group.');
+    const group = await this.getSuperuserGroupInfo();
+    return { user: toUserProfile(updatedUser), group };
+  }
+
+  async revokeSuperuserGroup(
+    targetUserId: string,
+    actorUserId: string,
+  ): Promise<{ user: UserProfile; group: UserGroupInfo }> {
+    if (!ObjectId.isValid(targetUserId)) {
+      throw new Error('Invalid user ID.');
+    }
+    if (targetUserId === actorUserId) {
+      throw new Error('You cannot revoke your own superuser privilege.');
+    }
+    const groupDoc = await this.mongo.collections.groups.findOne({ _id: SUPERUSER_GROUP });
+    const remaining = (groupDoc?.memberUserIds ?? []).filter((id) => id !== targetUserId);
+    if (remaining.length === 0) {
+      throw new Error('Cannot remove the last remaining superuser from the system.');
+    }
+
+    const now = new Date();
+    const [updatedUser] = await Promise.all([
+      this.mongo.collections.users.findOneAndUpdate(
+        { _id: new ObjectId(targetUserId) },
+        { $pull: { groups: SUPERUSER_GROUP }, $set: { updatedAt: now } },
+        { returnDocument: 'after' },
+      ),
+      this.mongo.collections.groups.updateOne(
+        { _id: SUPERUSER_GROUP },
+        { $pull: { memberUserIds: targetUserId }, $set: { updatedAt: now } },
+      ),
+    ]);
+
+    if (!updatedUser) throw new Error('Target user not found.');
+    const group = await this.getSuperuserGroupInfo();
+    return { user: toUserProfile(updatedUser), group };
+  }
+
+  async listUsersForAdmin(query?: string): Promise<AdminUserSummary[]> {
+    const q = (query ?? '').trim();
+    const filter: Record<string, unknown> = {};
+    if (q) {
+      const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = { $regex: escaped, $options: 'i' };
+      filter.$or = [
+        { email: regex },
+        { displayName: regex },
+        { firstName: regex },
+        { lastName: regex },
+      ];
+    }
+
+    const [users, profileCounts] = await Promise.all([
+      this.mongo.collections.users
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .limit(200)
+        .toArray(),
+      this.mongo.collections.deviceProfiles
+        .aggregate<{ _id: string; count: number }>([
+          { $group: { _id: '$userId', count: { $sum: 1 } } },
+        ])
+        .toArray(),
+    ]);
+
+    const countMap = new Map(profileCounts.map((c) => [c._id, c.count]));
+    return users.map((u) => {
+      const prof = toUserProfile(u);
+      return {
+        id: prof.id,
+        email: prof.email,
+        firstName: prof.firstName,
+        lastName: prof.lastName,
+        displayName: prof.displayName,
+        groups: prof.groups,
+        isSuperuser: prof.groups.includes(SUPERUSER_GROUP),
+        deviceProfileCount: countMap.get(prof.id) ?? 0,
+        createdAt: prof.createdAt,
+      };
+    });
+  }
 
   async register(input: RegisterRequest): Promise<AuthResponse> {
     const email = input.email.trim().toLowerCase();
@@ -120,6 +324,7 @@ export class AuthService {
     }
 
     const now = new Date();
+    const isEnvSuperuser = this.superuserEmailSet.has(email);
     const doc: UserDocument = {
       email,
       firstName,
@@ -130,6 +335,7 @@ export class AuthService {
       preferredTrackingDevice: 'auto',
       preferredUpdateRate: 'auto',
       autoStartStopEvents: false,
+      groups: isEnvSuperuser ? [SUPERUSER_GROUP] : [],
       passwordHash: hashPassword(input.password),
       createdAt: now,
       updatedAt: now,
@@ -137,6 +343,21 @@ export class AuthService {
 
     const result = await this.mongo.collections.users.insertOne(doc);
     doc._id = result.insertedId;
+    if (isEnvSuperuser) {
+      await this.mongo.collections.groups.updateOne(
+        { _id: SUPERUSER_GROUP },
+        {
+          $setOnInsert: {
+            name: SUPERUSER_GROUP,
+            description: 'System Superusers',
+            createdAt: now,
+          },
+          $addToSet: { memberUserIds: doc._id.toHexString() },
+          $set: { updatedAt: now },
+        },
+        { upsert: true },
+      );
+    }
     const user = toUserProfile(doc);
     return {
       token: this.signToken(user),

@@ -27,6 +27,8 @@ export interface AppConfig {
   apiKey: string;
   authSecret: string;
   publicWebUrl: string;
+  superuserEmails: string[];
+  defaultSuperuserUser: DevTestUserConfig | null;
   devTestUser: DevTestUserConfig | null;
   seedSampleSessions: boolean;
   sampleRunSessionId: string;
@@ -61,6 +63,35 @@ export function loadConfig(): AppConfig {
     rawProdFlag !== undefined
       ? rawProdFlag.toLowerCase() === 'true' || rawProdFlag === '1'
       : nodeEnv === 'production';
+
+  const rawSuperuserEmails =
+    process.env.SUPERUSER_EMAILS ??
+    process.env.DEFAULT_SUPERUSER_EMAIL ??
+    'nate@test.internal';
+  const superuserEmails = Array.from(
+    new Set(
+      rawSuperuserEmails
+        .split(/[,\s]+/)
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e.includes('@')),
+    ),
+  );
+
+  const defaultSuEmail =
+    process.env.DEFAULT_SUPERUSER_EMAIL?.trim() || 'nate@test.internal';
+  const defaultSuPassword =
+    process.env.DEFAULT_SUPERUSER_PASSWORD ?? 'nate@123';
+  const defaultSuperuserUser: DevTestUserConfig | null =
+    defaultSuEmail && defaultSuPassword
+      ? {
+          email: defaultSuEmail,
+          password: defaultSuPassword,
+          firstName: process.env.DEFAULT_SUPERUSER_FIRST_NAME?.trim() || 'Nate',
+          lastName: process.env.DEFAULT_SUPERUSER_LAST_NAME?.trim() || 'Cumpson',
+          gender: normalizeGender(process.env.DEFAULT_SUPERUSER_GENDER ?? 'male'),
+          dateOfBirth: process.env.DEFAULT_SUPERUSER_DOB?.trim() || '1988-05-12',
+        }
+      : null;
 
   const testEmail = process.env.TEST_USER_EMAIL?.trim();
   const testPassword = process.env.TEST_USER_PASSWORD;
@@ -98,6 +129,8 @@ export function loadConfig(): AppConfig {
     apiKey: process.env.API_KEY ?? '',
     authSecret: process.env.AUTH_SECRET ?? 'dev-tracking-secret-change-me',
     publicWebUrl: (process.env.PUBLIC_WEB_URL ?? 'http://localhost:3000').replace(/\/+$/, ''),
+    superuserEmails,
+    defaultSuperuserUser,
     devTestUser,
     seedSampleSessions:
       String(process.env.SEED_SAMPLE_SESSIONS ?? '').toLowerCase() === 'true',

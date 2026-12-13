@@ -115,7 +115,7 @@ async function main(): Promise<void> {
   await mongo.connect();
   app.log.info('Connected to MongoDB and verified 2dsphere GIS + session indexes');
 
-  const auth = new AuthService(mongo, config.authSecret);
+  const auth = new AuthService(mongo, config.authSecret, config.superuserEmails);
   const tracking = new TrackingService(mongo, config.publicWebUrl, {
     flushIntervalMs: config.telemetryBatchFlushMs,
     maxBatchSize: config.telemetryBatchMaxSize,
@@ -198,6 +198,19 @@ async function main(): Promise<void> {
       );
     }
   }
+
+  // Ensure default superuser (Nate by default via env) exists & superuser group is synced
+  if (config.nodeEnv === 'development' && config.defaultSuperuserUser) {
+    await ensureDevTestUser(
+      `http://127.0.0.1:${config.port}`,
+      config.defaultSuperuserUser,
+      app.log,
+    );
+  }
+  const suGroup = await auth.ensureSuperuserGroup();
+  app.log.info(
+    `Superuser group "${suGroup.name}" synced (${suGroup.memberUserIds.length} member(s), env defaults: ${config.superuserEmails.join(', ')})`,
+  );
 }
 
 main().catch((error) => {

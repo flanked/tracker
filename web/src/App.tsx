@@ -12,6 +12,7 @@ import {
   getUpcomingSessionsOrdered,
   getUserInitials,
   isAtLeastAge,
+  isSuperuser,
   isUserPartOfSession,
   MAX_LIVE_POSITION_USERS,
   MINIMUM_USER_AGE_YEARS,
@@ -42,6 +43,7 @@ import {
 } from './api';
 import { SessionMap } from './components/SessionMap';
 import { SpeedTelemetryCard } from './components/SpeedTelemetryCard';
+import { SuperuserCatalogTab } from './components/SuperuserCatalogTab';
 
 const TOKEN_STORAGE_KEY = 'tracking_web_token';
 
@@ -73,6 +75,7 @@ export function App() {
     localStorage.getItem(TOKEN_STORAGE_KEY),
   );
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [mainTab, setMainTab] = useState<'workspace' | 'superuser'>('workspace');
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -1099,6 +1102,24 @@ export function App() {
           <strong>Tracking</strong>
           <span className="muted">MongoDB GIS + Realtime Replay</span>
         </div>
+        {isSuperuser(user) && (
+          <nav className="topbar-tabs" aria-label="Main workspace navigation">
+            <button
+              type="button"
+              className={`topbar-tab-btn ${mainTab === 'workspace' ? 'active' : ''}`}
+              onClick={() => setMainTab('workspace')}
+            >
+              Events &amp; Map
+            </button>
+            <button
+              type="button"
+              className={`topbar-tab-btn superuser-tab ${mainTab === 'superuser' ? 'active' : ''}`}
+              onClick={() => setMainTab('superuser')}
+            >
+              ★ Superuser Catalog
+            </button>
+          </nav>
+        )}
         <div className="topbar-right">
           <span className={wsConnected ? 'badge live' : 'badge'}>
             {wsConnected ? '● WS LIVE' : '○ WS IDLE'}
@@ -1114,7 +1135,10 @@ export function App() {
               <span className="avatar-online-dot" />
             </span>
             <span className="avatar-meta">
-              <strong>{user.displayName}</strong>
+              <strong style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {user.displayName}
+                {isSuperuser(user) && <span className="superuser-pill">★ SU</span>}
+              </strong>
               <small>{user.email}</small>
             </span>
           </button>
@@ -1124,6 +1148,7 @@ export function App() {
             onClick={() => {
               localStorage.removeItem(TOKEN_STORAGE_KEY);
               setRememberedOnDevice(false);
+              setMainTab('workspace');
               setToken(null);
             }}
           >
@@ -2063,6 +2088,38 @@ export function App() {
 
       {statusMessage && <div className="status-bar">{statusMessage}</div>}
 
+      {mainTab === 'superuser' && isSuperuser(user) ? (
+        <SuperuserCatalogTab
+          token={token}
+          currentUser={user}
+          onOpenSessionOnMap={(sess) => {
+            setSessions((prev) =>
+              prev.some((s) => s.id === sess.id)
+                ? prev.map((s) => (s.id === sess.id ? sess : s))
+                : [sess, ...prev],
+            );
+            setSelectedId(sess.id);
+            setMainTab('workspace');
+          }}
+          onSessionMutated={(updated) => {
+            setSessions((prev) =>
+              prev.map((s) => (s.id === updated.id ? updated : s)),
+            );
+            setDetail((prev) =>
+              prev && prev.session.id === updated.id
+                ? { ...prev, session: updated }
+                : prev,
+            );
+          }}
+          onSessionDeleted={(deletedId) => {
+            setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+            setSelectedId((prev) => (prev === deletedId ? null : prev));
+            setDetail((prev) =>
+              prev && prev.session.id === deletedId ? null : prev,
+            );
+          }}
+        />
+      ) : (
       <div className="workspace">
         <aside className="sidebar">
           <div className="sidebar-header">
@@ -2256,7 +2313,7 @@ export function App() {
                           ? 'completed ✓'
                           : s.status}
                     </span>
-                    {s.ownerUserId === user.id &&
+                    {(s.ownerUserId === user.id || isSuperuser(user)) &&
                       (s.status === 'stopped' ||
                         s.status === 'finished' ||
                         s.status === 'completed' ||
@@ -2381,6 +2438,7 @@ export function App() {
 
                   {detail.session.status === 'scheduled' &&
                     (detail.session.ownerUserId === user.id ||
+                      isSuperuser(user) ||
                       detail.session.participantIds.includes(user.id)) && (
                       <button
                         type="button"
@@ -2389,14 +2447,14 @@ export function App() {
                           void handleStartScheduledSession(detail.session.id)
                         }
                       >
-                        {detail.session.ownerUserId === user.id
+                        {detail.session.ownerUserId === user.id || isSuperuser(user)
                           ? 'Start Event & Notify'
                           : 'Start Manually'}
                       </button>
                     )}
 
                   {detail.session.status === 'active' &&
-                    detail.session.ownerUserId === user.id && (
+                    (detail.session.ownerUserId === user.id || isSuperuser(user)) && (
                       <button
                         type="button"
                         className="btn-danger"
@@ -2414,7 +2472,7 @@ export function App() {
                       </button>
                     )}
 
-                  {detail.session.ownerUserId === user.id &&
+                  {(detail.session.ownerUserId === user.id || isSuperuser(user)) &&
                     (detail.session.status === 'stopped' ||
                       detail.session.status === 'finished' ||
                       detail.session.status === 'completed' ||
@@ -2840,6 +2898,7 @@ export function App() {
           )}
         </main>
       </div>
+      )}
     </div>
   );
 }
