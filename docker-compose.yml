@@ -35,6 +35,7 @@ services:
         ipv4_address: ${MOSQUITTO_IP:-172.28.0.40}
 
   mqtt-router:
+    image: ${IMAGE_REGISTRY:+${IMAGE_REGISTRY}/}tracking-mqtt-router:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: mqtt-router/Dockerfile
@@ -61,6 +62,7 @@ services:
       CACHE_TTL_MS: ${ROUTING_CACHE_TTL_MS:-3000}
 
   backend:
+    image: ${IMAGE_REGISTRY:+${IMAGE_REGISTRY}/}tracking-backend:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -112,6 +114,7 @@ services:
       SAMPLE_SOCCER_SESSION_ID: ${SAMPLE_SOCCER_SESSION_ID:-675100000000000000000002}
 
   web:
+    image: ${IMAGE_REGISTRY:+${IMAGE_REGISTRY}/}tracking-web:${IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: web/Dockerfile
