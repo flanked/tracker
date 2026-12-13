@@ -15,6 +15,7 @@
     "build:web": "npm --workspace=web run build",
     "build:android:apk": "node scripts/build-android-apk.mjs",
     "build:android:apk:lan": "node scripts/build-android-apk.mjs --lan",
+    "install:android:apk": "bash scripts/install-android-apk.sh",
     "wearos:emulator": "node scripts/start-wearos-emulator.mjs",
     "dev:backend": "npm --workspace=backend run dev",
     "dev:web": "npm --workspace=web run dev",
