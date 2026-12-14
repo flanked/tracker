@@ -246,7 +246,7 @@ export function LoginPanel({
             <View style={styles.backendRow}>
               <TextInput
                 style={[styles.input, { flex: 1 }]}
-                placeholder="e.g. 192.168.1.50 or 192.168.1.50:8080"
+                placeholder="e.g. 192.168.1.50 or https://tracking.example.com"
                 placeholderTextColor="#64748b"
                 autoCapitalize="none"
                 autoCorrect={false}

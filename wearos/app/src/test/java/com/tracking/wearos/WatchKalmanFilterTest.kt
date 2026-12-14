@@ -74,7 +74,7 @@ class WatchKalmanFilterTest {
         val httpsCfg = explicit.copy(backendBaseUrl = "https://192.168.1.10", mqttWsUrl = null)
         assertEquals("wss://192.168.1.10/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(httpsCfg))
 
-        val httpCfg = explicit.copy(backendBaseUrl = "http://192.168.1.10:8080", mqttWsUrl = null)
-        assertEquals("ws://192.168.1.10:9003/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(httpCfg))
+        val httpCfg = explicit.copy(backendBaseUrl = "http://192.168.1.10", mqttWsUrl = null)
+        assertEquals("ws://192.168.1.10/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(httpCfg))
     }
 }

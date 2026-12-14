@@ -160,7 +160,7 @@ Options:
   --debug                Build debug APK (requires Metro bundler)
   --lan                  Auto-detect this computer's LAN IPv4 address for API/WS URLs
   --production           Lock APK to production backend (hides custom local IP input)
-  --api-url <url>        Explicit backend API URL (e.g. http://192.168.1.25:8080)
+  --api-url <url>        Explicit backend API URL (e.g. http://192.168.1.25 or https://tracking.example.com)
   --ws-url <url>         Explicit WebSocket URL (auto-derived from --api-url if omitted)
   --autologin            Bake dev test-user auto-login into the APK
   --no-autologin         Disable dev auto-login in the APK (default for --release)
@@ -172,9 +172,8 @@ Options:
   }
 
   const fileEnv = parseEnvFile(path.join(projectRoot, '.env'));
-  const port = fileEnv.PORT || process.env.PORT || '8080';
 
-  let apiBaseUrl = opts.apiUrl || process.env.EXPO_PUBLIC_API_URL || fileEnv.EXPO_PUBLIC_API_URL || `http://localhost:${port}`;
+  let apiBaseUrl = opts.apiUrl || process.env.EXPO_PUBLIC_API_URL || fileEnv.EXPO_PUBLIC_API_URL || 'http://localhost';
   let wsUrl = opts.wsUrl || process.env.EXPO_PUBLIC_WS_URL || fileEnv.EXPO_PUBLIC_WS_URL || deriveWsUrl(apiBaseUrl);
 
   if (opts.useLan && !opts.apiUrl) {
@@ -182,8 +181,8 @@ Options:
     if (!lanIp) {
       throw new Error('Could not detect a non-loopback LAN IPv4 address. Pass --api-url <url> explicitly.');
     }
-    apiBaseUrl = `http://${lanIp}:${port}`;
-    wsUrl = opts.wsUrl || `ws://${lanIp}:${port}/ws`;
+    apiBaseUrl = `http://${lanIp}`;
+    wsUrl = opts.wsUrl || `ws://${lanIp}/ws`;
   } else if (opts.apiUrl && !opts.wsUrl) {
     wsUrl = deriveWsUrl(opts.apiUrl);
   }
@@ -229,11 +228,10 @@ Options:
     opts.production ||
     String(process.env.PRODUCTION_MODE || '').toLowerCase() === 'true';
 
-  const mqttWsPort = fileEnv.MQTT_WS_PORT || process.env.MQTT_WS_PORT || '9003';
   const hostMatch = /^https?:\/\/([^/:]+)/i.exec(apiBaseUrl);
   const derivedMqttWsUrl = apiBaseUrl.startsWith('https://')
     ? `${apiBaseUrl.replace(/^https:\/\//i, 'wss://')}/mqtt`
-    : `ws://${hostMatch?.[1] || 'localhost'}:${mqttWsPort}/mqtt`;
+    : `ws://${hostMatch?.[1] || 'localhost'}/mqtt`;
 
   console.log('============================================================');
   console.log(' Tracking Android APK Builder');

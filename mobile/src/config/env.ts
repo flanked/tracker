@@ -38,7 +38,10 @@ export const IS_PRODUCTION_BUILD: boolean = Boolean(
 export const DEFAULT_ENDPOINT_CONFIG: EndpointConfig = {
   apiBaseUrl: devEnv.apiBaseUrl || extra.apiBaseUrl || 'http://localhost',
   wsUrl: devEnv.wsUrl || extra.wsUrl || 'ws://localhost/ws',
-  mqttWsUrl: (devEnv as { mqttWsUrl?: string }).mqttWsUrl || extra.mqttWsUrl || '',
+  mqttWsUrl:
+    (devEnv as { mqttWsUrl?: string }).mqttWsUrl ||
+    extra.mqttWsUrl ||
+    'ws://localhost/mqtt',
   apiKey: devEnv.apiKey || extra.apiKey || '',
 };
 
@@ -108,5 +111,7 @@ export function extractBackendHostDisplay(apiBaseUrl: string): string {
   const match = /^http:\/\/([^/]+)$/i.exec(trimmed);
   if (!match) return trimmed;
   const hostPort = match[1];
-  return hostPort.endsWith(':8080') ? hostPort.slice(0, -5) : hostPort;
+  if (hostPort.endsWith(':80')) return hostPort.slice(0, -3);
+  if (hostPort.endsWith(':8080')) return hostPort.slice(0, -5);
+  return hostPort;
 }

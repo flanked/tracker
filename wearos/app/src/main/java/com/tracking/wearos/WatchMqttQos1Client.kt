@@ -26,7 +26,7 @@ import kotlin.math.roundToLong
  * Lightweight native MQTT 3.1.1 over WebSocket client for Wear OS (built on OkHttp).
  *
  * Used when the watch has direct internet (LTE/Wi-Fi) and no paired Bluetooth phone:
- * - Connects to `wss://<host>/mqtt` (or `ws://<host>:9003/mqtt` in local dev)
+ * - Connects to `wss://<host>/mqtt` (port 443) or `ws://<host>/mqtt` (port 80)
  * - Publishes compact UTF-8 JSON `track_point` payloads to `usertracking/<userId>` with QoS 1
  * - Waits for MQTT `PUBACK` (`0x40`) matching each `packetId` before advancing the MQTT cursor
  */
@@ -43,7 +43,7 @@ class WatchMqttQos1Client {
             }
             val withoutScheme = api.removePrefix("http://").removePrefix("https://")
             val host = withoutScheme.substringBefore('/').substringBefore(':').ifBlank { "10.0.2.2" }
-            return "ws://$host:9003/mqtt"
+            return "ws://$host/mqtt"
         }
     }
 

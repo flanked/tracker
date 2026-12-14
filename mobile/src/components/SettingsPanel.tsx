@@ -326,7 +326,7 @@ export function SettingsPanel({
               }}
               autoCapitalize="none"
               autoCorrect={false}
-              placeholder="http://192.168.1.50:8080"
+              placeholder="http://192.168.1.50 (or https://...)"
               placeholderTextColor="#64748b"
             />
 
@@ -340,7 +340,7 @@ export function SettingsPanel({
               }}
               autoCapitalize="none"
               autoCorrect={false}
-              placeholder="ws://192.168.1.50:8080/ws"
+              placeholder="ws://192.168.1.50/ws (or wss://.../ws)"
               placeholderTextColor="#64748b"
             />
 
@@ -354,7 +354,7 @@ export function SettingsPanel({
               }}
               autoCapitalize="none"
               autoCorrect={false}
-              placeholder="ws://192.168.1.50:9003/mqtt"
+              placeholder="ws://192.168.1.50/mqtt (or wss://.../mqtt)"
               placeholderTextColor="#64748b"
             />
 

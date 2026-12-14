@@ -36,8 +36,9 @@ module.exports = () => {
       ...baseConfig.expo,
       extra: {
         ...(baseConfig.expo.extra || {}),
-        apiBaseUrl: env.EXPO_PUBLIC_API_URL || 'http://localhost:8080',
-        wsUrl: env.EXPO_PUBLIC_WS_URL || 'ws://localhost:8080/ws',
+        apiBaseUrl: env.EXPO_PUBLIC_API_URL || 'http://localhost',
+        wsUrl: env.EXPO_PUBLIC_WS_URL || 'ws://localhost/ws',
+        mqttWsUrl: env.EXPO_PUBLIC_MQTT_WS_URL || 'ws://localhost/mqtt',
         apiKey: env.EXPO_PUBLIC_API_KEY || '',
         devAutoLogin: autoLogin,
         testUserEmail: autoLogin ? env.TEST_USER_EMAIL || 'test@test.internal' : '',
