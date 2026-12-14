@@ -72,6 +72,7 @@ func main() {
 		AddBroker(brokerURL).
 		SetClientID(clientID).
 		SetAutoReconnect(true).
+		SetMaxReconnectInterval(10 * time.Second).
 		SetConnectRetry(true).
 		SetConnectRetryInterval(2 * time.Second).
 		SetKeepAlive(30 * time.Second).

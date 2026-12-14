@@ -1,5 +1,8 @@
-import type {
-  ActivityType,
+import {
+  computeRetryBackoffMs,
+  MQTT_RETRY_INITIAL_MS,
+  MQTT_RETRY_MAX_MS,
+  type ActivityType,
   AdminDeviceProfile,
   AdminSessionCatalogQuery,
   AdminSessionCatalogResponse,
@@ -677,68 +680,174 @@ export function connectSessionSocket(
     onStatusChange: (connected: boolean) => void;
   },
 ): SessionSocketController {
-  const ws = new WebSocket(buildWsUrl(token));
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let connecting = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: number | null = null;
+  let pingTimer: number | null = null;
+  let awaitingPong = false;
   let desiredLiveSessionId: string | null = handlers.initialSubscribeLive
     ? sessionId
     : null;
 
   const sendSafe = (payload: Record<string, unknown>) => {
-    if (ws.readyState === WebSocket.OPEN) {
+    if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(payload));
     }
   };
 
-  ws.onopen = () => {
-    handlers.onStatusChange(true);
-    if (desiredLiveSessionId) {
-      sendSafe({
-        type: 'session:live:subscribe',
-        sessionId: desiredLiveSessionId,
-      });
+  const clearTimers = () => {
+    if (pingTimer !== null) {
+      window.clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
   };
 
-  ws.onmessage = (ev) => {
+  const scheduleReconnect = () => {
+    if (stopped || reconnectTimer !== null) return;
+    reconnectAttempt += 1;
+    const delayMs = computeRetryBackoffMs(
+      reconnectAttempt,
+      MQTT_RETRY_INITIAL_MS,
+      MQTT_RETRY_MAX_MS,
+    );
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      openSocket();
+    }, delayMs);
+  };
+
+  const openSocket = () => {
+    if (stopped || connecting) return;
+    if (ws && ws.readyState === WebSocket.OPEN) return;
+    connecting = true;
+    let sock: WebSocket;
     try {
-      const msg = JSON.parse(String(ev.data)) as WsServerMessage;
-      if (msg.type === 'session:position' && msg.sessionId === sessionId) {
-        handlers.onPosition(msg.data);
-      } else if (
-        msg.type === 'session:live:snapshot' &&
-        msg.sessionId === sessionId
-      ) {
-        handlers.onLiveSnapshot?.({
-          sessionId: msg.sessionId,
-          positions: msg.positions,
-          orderedUserIds: msg.orderedUserIds,
-        });
-      } else if (msg.type === 'session:status') {
-        handlers.onSessionStatus(msg.data);
-      } else if (msg.type === 'session:started') {
-        handlers.onSessionStarted?.({
-          session: msg.session,
-          triggeredByName: msg.triggeredByName,
-        });
-      } else if (msg.type === 'session:stopped') {
-        handlers.onSessionStopped?.({
-          session: msg.session,
-          reason: msg.reason,
-        });
-      } else if (msg.type === 'session:deleted') {
-        handlers.onSessionDeleted?.(msg.sessionId);
-      }
+      sock = new WebSocket(buildWsUrl(token));
     } catch {
-      // Ignore malformed messages
+      connecting = false;
+      handlers.onStatusChange(false);
+      scheduleReconnect();
+      return;
     }
+    ws = sock;
+
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      connecting = false;
+      reconnectAttempt = 0;
+      awaitingPong = false;
+      handlers.onStatusChange(true);
+      if (desiredLiveSessionId) {
+        sendSafe({
+          type: 'session:live:subscribe',
+          sessionId: desiredLiveSessionId,
+        });
+      }
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      pingTimer = window.setInterval(() => {
+        if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+        if (awaitingPong) {
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        awaitingPong = true;
+        sendSafe({ type: 'ping' });
+      }, 25_000);
+    };
+
+    sock.onmessage = (ev) => {
+      if (ws !== sock) return;
+      try {
+        const msg = JSON.parse(String(ev.data)) as WsServerMessage;
+        if (msg.type === 'pong' || msg.type === 'ready') {
+          awaitingPong = false;
+          return;
+        }
+        if (msg.type === 'session:position' && msg.sessionId === sessionId) {
+          handlers.onPosition(msg.data);
+        } else if (
+          msg.type === 'session:live:snapshot' &&
+          msg.sessionId === sessionId
+        ) {
+          handlers.onLiveSnapshot?.({
+            sessionId: msg.sessionId,
+            positions: msg.positions,
+            orderedUserIds: msg.orderedUserIds,
+          });
+        } else if (msg.type === 'session:status') {
+          handlers.onSessionStatus(msg.data);
+        } else if (msg.type === 'session:started') {
+          handlers.onSessionStarted?.({
+            session: msg.session,
+            triggeredByName: msg.triggeredByName,
+          });
+        } else if (msg.type === 'session:stopped') {
+          handlers.onSessionStopped?.({
+            session: msg.session,
+            reason: msg.reason,
+          });
+        } else if (msg.type === 'session:deleted') {
+          handlers.onSessionDeleted?.(msg.sessionId);
+        }
+      } catch {
+        // Ignore malformed messages
+      }
+    };
+
+    const handleDrop = () => {
+      if (ws === sock) {
+        ws = null;
+      }
+      connecting = false;
+      awaitingPong = false;
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      handlers.onStatusChange(false);
+      scheduleReconnect();
+    };
+
+    sock.onerror = handleDrop;
+    sock.onclose = handleDrop;
   };
 
-  ws.onclose = () => {
-    handlers.onStatusChange(false);
+  const handleOnline = () => {
+    if (stopped) return;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    openSocket();
   };
+  window.addEventListener('online', handleOnline);
+  openSocket();
 
   return {
     disconnect: () => {
-      ws.close();
+      stopped = true;
+      connecting = false;
+      window.removeEventListener('online', handleOnline);
+      clearTimers();
+      if (ws) {
+        const old = ws;
+        ws = null;
+        try {
+          old.close();
+        } catch {
+          // ignore
+        }
+      }
     },
     subscribeLive: (targetSessionId: string) => {
       desiredLiveSessionId = targetSessionId;
@@ -767,31 +876,153 @@ export function connectPublicShareSocket(
     onExpired?: () => void;
   },
 ): { disconnect: () => void } {
-  const ws = new WebSocket(buildShareWsUrl(shareToken));
-  ws.onopen = () => {
-    handlers.onStatusChange(true);
+  let ws: WebSocket | null = null;
+  let stopped = false;
+  let connecting = false;
+  let reconnectAttempt = 0;
+  let reconnectTimer: number | null = null;
+  let pingTimer: number | null = null;
+  let awaitingPong = false;
+
+  const clearTimers = () => {
+    if (pingTimer !== null) {
+      window.clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
   };
-  ws.onmessage = (ev) => {
+
+  const scheduleReconnect = () => {
+    if (stopped || reconnectTimer !== null) return;
+    reconnectAttempt += 1;
+    const delayMs = computeRetryBackoffMs(
+      reconnectAttempt,
+      MQTT_RETRY_INITIAL_MS,
+      MQTT_RETRY_MAX_MS,
+    );
+    reconnectTimer = window.setTimeout(() => {
+      reconnectTimer = null;
+      openSocket();
+    }, delayMs);
+  };
+
+  const openSocket = () => {
+    if (stopped || connecting) return;
+    if (ws && ws.readyState === WebSocket.OPEN) return;
+    connecting = true;
+    let sock: WebSocket;
     try {
-      const msg = JSON.parse(String(ev.data)) as WsServerMessage;
-      if (msg.type === 'session:position' && msg.sessionId === sessionId) {
-        handlers.onPosition(msg.data);
-      } else if (msg.type === 'session:status' && msg.data.id === sessionId) {
-        handlers.onSessionStatus(msg.data);
-      }
+      sock = new WebSocket(buildShareWsUrl(shareToken));
     } catch {
-      // Ignore malformed messages
+      connecting = false;
+      handlers.onStatusChange(false);
+      scheduleReconnect();
+      return;
     }
+    ws = sock;
+
+    sock.onopen = () => {
+      if (ws !== sock) return;
+      connecting = false;
+      reconnectAttempt = 0;
+      awaitingPong = false;
+      handlers.onStatusChange(true);
+      if (pingTimer !== null) window.clearInterval(pingTimer);
+      pingTimer = window.setInterval(() => {
+        if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
+        if (awaitingPong) {
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        awaitingPong = true;
+        try {
+          sock.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+        }
+      }, 25_000);
+    };
+
+    sock.onmessage = (ev) => {
+      if (ws !== sock) return;
+      try {
+        const msg = JSON.parse(String(ev.data)) as WsServerMessage;
+        if (msg.type === 'pong' || msg.type === 'ready') {
+          awaitingPong = false;
+          return;
+        }
+        if (msg.type === 'session:position' && msg.sessionId === sessionId) {
+          handlers.onPosition(msg.data);
+        } else if (msg.type === 'session:status' && msg.data.id === sessionId) {
+          handlers.onSessionStatus(msg.data);
+        }
+      } catch {
+        // Ignore malformed messages
+      }
+    };
+
+    sock.onerror = () => {
+      // onclose handles cleanup and reconnect
+    };
+
+    sock.onclose = (ev) => {
+      if (ws === sock) {
+        ws = null;
+      }
+      connecting = false;
+      awaitingPong = false;
+      if (pingTimer !== null) {
+        window.clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      handlers.onStatusChange(false);
+      if (ev.code === 4010) {
+        stopped = true;
+        clearTimers();
+        handlers.onExpired?.();
+        return;
+      }
+      scheduleReconnect();
+    };
   };
-  ws.onclose = (ev) => {
-    handlers.onStatusChange(false);
-    if (ev.code === 4010) {
-      handlers.onExpired?.();
+
+  const handleOnline = () => {
+    if (stopped) return;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
+    openSocket();
   };
+  window.addEventListener('online', handleOnline);
+  openSocket();
+
   return {
     disconnect: () => {
-      ws.close();
+      stopped = true;
+      connecting = false;
+      window.removeEventListener('online', handleOnline);
+      clearTimers();
+      if (ws) {
+        const old = ws;
+        ws = null;
+        try {
+          old.close();
+        } catch {
+          // ignore
+        }
+      }
     },
   };
 }

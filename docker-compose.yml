@@ -25,8 +25,8 @@ services:
     container_name: tracking-mosquitto
     restart: unless-stopped
     ports:
-      - '${MQTT_TCP_PORT:-1883}:1883'
-      - '${MQTT_WS_PORT:-9003}:9003'
+      - '1883:1883'
+      - '9003:9003'
     volumes:
       - ./infra/mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
       - mosquitto_data:/mosquitto/data
@@ -47,7 +47,7 @@ services:
       mosquitto:
         condition: service_started
     ports:
-      - '${MQTT_ROUTER_HEALTH_PORT:-18090}:8090'
+      - '8090:8090'
     networks:
       tracking_net:
         ipv4_address: ${MQTT_ROUTER_IP:-172.28.0.25}
@@ -74,7 +74,7 @@ services:
       mosquitto:
         condition: service_started
     ports:
-      - '${PORT:-8080}:8080'
+      - '8080:8080'
     networks:
       tracking_net:
         ipv4_address: ${BACKEND_IP:-172.28.0.20}
@@ -124,9 +124,9 @@ services:
       - backend
       - mosquitto
     ports:
-      - '${WEB_HTTP_PORT:-80}:80'
-      - '${WEB_HTTPS_PORT:-443}:443'
-      - '${MQTT_TLS_PORT:-8883}:8883'
+      - '80:80'
+      - '443:443'
+      - '8883:8883'
     networks:
       tracking_net:
         ipv4_address: ${NGINX_IP:-172.28.0.30}

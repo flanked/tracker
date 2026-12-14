@@ -303,7 +303,7 @@ export function SettingsPanel({
                 onChangeText={(txt) => {
                   setBackendHost(txt);
                   setEndpointSavedMsg(null);
-                  const derived = buildEndpointConfigFromHost(txt, '8080', apiKey);
+                  const derived = buildEndpointConfigFromHost(txt, '80', apiKey);
                   setApiBaseUrl(derived.apiBaseUrl);
                   setWsUrl(derived.wsUrl);
                   setMqttWsUrl(derived.mqttWsUrl ?? '');

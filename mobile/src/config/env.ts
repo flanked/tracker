@@ -36,8 +36,8 @@ export const IS_PRODUCTION_BUILD: boolean = Boolean(
 );
 
 export const DEFAULT_ENDPOINT_CONFIG: EndpointConfig = {
-  apiBaseUrl: devEnv.apiBaseUrl || extra.apiBaseUrl || 'http://localhost:8080',
-  wsUrl: devEnv.wsUrl || extra.wsUrl || 'ws://localhost:8080/ws',
+  apiBaseUrl: devEnv.apiBaseUrl || extra.apiBaseUrl || 'http://localhost',
+  wsUrl: devEnv.wsUrl || extra.wsUrl || 'ws://localhost/ws',
   mqttWsUrl: (devEnv as { mqttWsUrl?: string }).mqttWsUrl || extra.mqttWsUrl || '',
   apiKey: devEnv.apiKey || extra.apiKey || '',
 };
@@ -51,10 +51,11 @@ export const DEV_AUTO_LOGIN_CONFIG: DevAutoLoginConfig = {
 /**
  * Builds a complete EndpointConfig (REST API, WebSocket, and MQTT-over-WS URLs)
  * from a bare IP address (e.g. `192.168.1.50`), `host:port`, or full HTTP/HTTPS URL.
+ * Uses port 80 (`http`/`ws`) and port 443 (`https`/`wss`) through Nginx by default.
  */
 export function buildEndpointConfigFromHost(
   rawInput: string,
-  defaultPort = '8080',
+  defaultPort = '80',
   existingApiKey = '',
 ): EndpointConfig {
   const trimmed = rawInput.trim().replace(/\/+$/, '');
@@ -67,6 +68,10 @@ export function buildEndpointConfigFromHost(
     apiBaseUrl = trimmed;
   } else if (trimmed.includes(':')) {
     apiBaseUrl = `http://${trimmed}`;
+  } else if (defaultPort === '80' || !defaultPort) {
+    apiBaseUrl = `http://${trimmed}`;
+  } else if (defaultPort === '443') {
+    apiBaseUrl = `https://${trimmed}`;
   } else {
     apiBaseUrl = `http://${trimmed}:${defaultPort}`;
   }
@@ -80,7 +85,7 @@ export function buildEndpointConfigFromHost(
   const hostname = hostMatch?.[1] || 'localhost';
   const mqttWsUrl = isHttps
     ? `${apiBaseUrl.replace(/^https:\/\//i, 'wss://')}/mqtt`
-    : `ws://${hostname}:9003/mqtt`;
+    : `ws://${hostname}/mqtt`;
 
   return {
     apiBaseUrl,

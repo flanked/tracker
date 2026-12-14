@@ -1,5 +1,8 @@
-import type {
-  ActiveDeviceMetadata,
+import {
+  computeRetryBackoffMs,
+  MQTT_RETRY_INITIAL_MS,
+  MQTT_RETRY_MAX_MS,
+  type ActiveDeviceMetadata,
   ActivityType,
   AuthResponse,
   ClaimTrackerResponse,
@@ -38,8 +41,42 @@ export interface HealthResponse {
   timestamp: string;
 }
 
+export interface TrackingWsHandlers {
+  onStatusChange: (connected: boolean) => void;
+  onPositionUpdate: (snapshot: TrackedDeviceSnapshot) => void;
+  onSessionPosition: (sessionId: string, sample: PositionHistorySample) => void;
+  onLiveSnapshot?: (payload: {
+    sessionId: string;
+    positions: PositionHistorySample[];
+    orderedUserIds: string[];
+  }) => void;
+  onSessionStatus: (session: TrackingSession) => void;
+  onSessionStarted?: (payload: {
+    session: TrackingSession;
+    triggeredByUserId: string;
+    triggeredByName: string;
+  }) => void;
+  onSessionStopped?: (payload: {
+    session: TrackingSession;
+    reason: 'manual' | 'scheduled_end';
+    triggeredByName?: string;
+  }) => void;
+  onSessionDeleted?: (sessionId: string) => void;
+  onGeofenceAlert: (alert: GeofenceAlertEvent) => void;
+  onError: (msg: string) => void;
+}
+
 export class TrackingClient {
   private ws: WebSocket | null = null;
+  private wsHandlers: TrackingWsHandlers | null = null;
+  private wsStopped = true;
+  private wsConnecting = false;
+  private wsReconnectAttempt = 0;
+  private wsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private wsPingTimer: ReturnType<typeof setInterval> | null = null;
+  private wsAwaitingPong = false;
+  private desiredSessionIds: string[] = [];
+  private desiredLiveSessionId: string | null = null;
   private config: EndpointConfig;
   private authToken: string | null = null;
 
@@ -404,31 +441,72 @@ export class TrackingClient {
     });
   }
 
-  connectWebSocket(handlers: {
-    onStatusChange: (connected: boolean) => void;
-    onPositionUpdate: (snapshot: TrackedDeviceSnapshot) => void;
-    onSessionPosition: (sessionId: string, sample: PositionHistorySample) => void;
-    onLiveSnapshot?: (payload: {
-      sessionId: string;
-      positions: PositionHistorySample[];
-      orderedUserIds: string[];
-    }) => void;
-    onSessionStatus: (session: TrackingSession) => void;
-    onSessionStarted?: (payload: {
-      session: TrackingSession;
-      triggeredByUserId: string;
-      triggeredByName: string;
-    }) => void;
-    onSessionStopped?: (payload: {
-      session: TrackingSession;
-      reason: 'manual' | 'scheduled_end';
-      triggeredByName?: string;
-    }) => void;
-    onSessionDeleted?: (sessionId: string) => void;
-    onGeofenceAlert: (alert: GeofenceAlertEvent) => void;
-    onError: (msg: string) => void;
-  }): void {
+  connectWebSocket(handlers: TrackingWsHandlers): void {
     this.disconnectWebSocket();
+    this.wsHandlers = handlers;
+    this.wsStopped = false;
+    this.wsReconnectAttempt = 0;
+    this.openWebSocket();
+  }
+
+  /**
+   * Immediately attempts to reconnect `/ws` if disconnected (e.g. when returning to foreground).
+   */
+  reconnectWebSocketNow(): void {
+    if (this.wsStopped || !this.wsHandlers || this.wsConnecting) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
+    }
+    this.openWebSocket();
+  }
+
+  private scheduleWsReconnect(): void {
+    if (this.wsStopped || this.wsReconnectTimer || !this.wsHandlers) return;
+    this.wsReconnectAttempt += 1;
+    const delayMs = computeRetryBackoffMs(
+      this.wsReconnectAttempt,
+      MQTT_RETRY_INITIAL_MS,
+      MQTT_RETRY_MAX_MS,
+    );
+    this.wsReconnectTimer = setTimeout(() => {
+      this.wsReconnectTimer = null;
+      this.openWebSocket();
+    }, delayMs);
+  }
+
+  private startWsKeepAlive(socket: WebSocket): void {
+    if (this.wsPingTimer) clearInterval(this.wsPingTimer);
+    this.wsAwaitingPong = false;
+    this.wsPingTimer = setInterval(() => {
+      if (this.ws !== socket || socket.readyState !== WebSocket.OPEN) return;
+      if (this.wsAwaitingPong) {
+        // Missed previous pong -> zombie socket, force reconnect
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.wsAwaitingPong = true;
+      try {
+        socket.send(JSON.stringify({ type: 'ping' } satisfies WsClientMessage));
+      } catch {
+        try {
+          socket.close();
+        } catch {
+          // ignore
+        }
+      }
+    }, 25_000);
+  }
+
+  private openWebSocket(): void {
+    const handlers = this.wsHandlers;
+    if (this.wsStopped || !handlers || this.wsConnecting) return;
+    this.wsConnecting = true;
 
     const params = new URLSearchParams();
     if (this.authToken) params.set('token', this.authToken);
@@ -436,16 +514,40 @@ export class TrackingClient {
     const qs = params.toString();
     const url = qs ? `${this.config.wsUrl}?${qs}` : this.config.wsUrl;
 
-    const socket = new WebSocket(url);
+    let socket: WebSocket;
+    try {
+      socket = new WebSocket(url);
+    } catch {
+      this.wsConnecting = false;
+      handlers.onStatusChange(false);
+      this.scheduleWsReconnect();
+      return;
+    }
     this.ws = socket;
 
     socket.onopen = () => {
+      if (this.ws !== socket) return;
+      this.wsConnecting = false;
+      this.wsReconnectAttempt = 0;
       handlers.onStatusChange(true);
+      this.startWsKeepAlive(socket);
+
+      if (this.desiredSessionIds.length > 0) {
+        this.subscribeSessions(this.desiredSessionIds);
+      }
+      if (this.desiredLiveSessionId) {
+        this.subscribeLiveSession(this.desiredLiveSessionId);
+      }
     };
 
     socket.onmessage = (event) => {
+      if (this.ws !== socket) return;
       try {
         const msg = JSON.parse(String(event.data)) as WsServerMessage;
+        if (msg.type === 'pong' || msg.type === 'ready') {
+          this.wsAwaitingPong = false;
+          return;
+        }
         if (msg.type === 'position:update') {
           handlers.onPositionUpdate(msg.data);
         } else if (msg.type === 'session:position') {
@@ -482,16 +584,29 @@ export class TrackingClient {
       }
     };
 
-    socket.onerror = () => {
-      handlers.onError('WebSocket connection error');
+    const handleDrop = (isError: boolean) => {
+      if (this.ws === socket) {
+        this.ws = null;
+      }
+      this.wsConnecting = false;
+      this.wsAwaitingPong = false;
+      if (this.wsPingTimer) {
+        clearInterval(this.wsPingTimer);
+        this.wsPingTimer = null;
+      }
+      handlers.onStatusChange(false);
+      if (isError) {
+        handlers.onError('WebSocket connection dropped — reconnecting...');
+      }
+      this.scheduleWsReconnect();
     };
 
-    socket.onclose = () => {
-      handlers.onStatusChange(false);
-    };
+    socket.onerror = () => handleDrop(true);
+    socket.onclose = () => handleDrop(false);
   }
 
   subscribeSessions(sessionIds: string[]): void {
+    this.desiredSessionIds = [...sessionIds];
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const msg: WsClientMessage = {
       type: 'subscribe',
@@ -501,6 +616,7 @@ export class TrackingClient {
   }
 
   subscribeLiveSession(sessionId: string): void {
+    this.desiredLiveSessionId = sessionId;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const msg: WsClientMessage = {
       type: 'session:live:subscribe',
@@ -510,6 +626,9 @@ export class TrackingClient {
   }
 
   unsubscribeLiveSession(sessionId?: string): void {
+    if (!sessionId || this.desiredLiveSessionId === sessionId) {
+      this.desiredLiveSessionId = null;
+    }
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const msg: WsClientMessage = {
       type: 'session:live:unsubscribe',
@@ -531,9 +650,26 @@ export class TrackingClient {
   }
 
   disconnectWebSocket(): void {
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
+    this.wsStopped = true;
+    this.wsConnecting = false;
+    this.wsAwaitingPong = false;
+    if (this.wsReconnectTimer) {
+      clearTimeout(this.wsReconnectTimer);
+      this.wsReconnectTimer = null;
     }
+    if (this.wsPingTimer) {
+      clearInterval(this.wsPingTimer);
+      this.wsPingTimer = null;
+    }
+    if (this.ws) {
+      const old = this.ws;
+      this.ws = null;
+      try {
+        old.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.wsHandlers?.onStatusChange(false);
   }
 }

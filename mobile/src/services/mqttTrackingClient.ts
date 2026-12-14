@@ -22,8 +22,8 @@ import type { EndpointConfig } from '../config/env';
 /**
  * Derives the Mosquitto MQTT-over-WebSocket URL from the mobile endpoint config:
  * - Explicit `config.mqttWsUrl` if set.
- * - `wss://<host>/mqtt` when `apiBaseUrl` uses HTTPS (Nginx port 443 -> Mosquitto 9003).
- * - `ws://<hostname>:9003/mqtt` when `apiBaseUrl` uses plain HTTP in local Wi-Fi dev.
+ * - `wss://<host>/mqtt` (port 443) when `apiBaseUrl` uses HTTPS.
+ * - `ws://<host>/mqtt` (port 80) when `apiBaseUrl` uses HTTP (proxied by Nginx to Mosquitto 9003).
  */
 export function resolveMobileMqttWsUrl(config: EndpointConfig): string {
   if (config.mqttWsUrl && config.mqttWsUrl.trim()) {
@@ -35,7 +35,7 @@ export function resolveMobileMqttWsUrl(config: EndpointConfig): string {
   }
   const match = /^https?:\/\/([^/:]+)/i.exec(api);
   const host = match?.[1] || 'localhost';
-  return `ws://${host}:9003/mqtt`;
+  return `ws://${host}/mqtt`;
 }
 
 interface PendingPubAck {
@@ -59,6 +59,7 @@ export class MobileMqttTrackingClient {
   private connecting = false;
   private stopped = true;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private awaitingPingResp = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private nextPacketId = 1;
@@ -275,6 +276,10 @@ export class MobileMqttTrackingClient {
         const bytes = new Uint8Array(event.data);
         const decoded = decodeMqtt311ControlPackets(bytes);
 
+        if (decoded.hasPingResp) {
+          this.awaitingPingResp = false;
+        }
+
         if (decoded.connAckCode !== null) {
           this.connecting = false;
           if (decoded.connAckCode === 0x00) {
@@ -338,9 +343,26 @@ export class MobileMqttTrackingClient {
 
   private startKeepAlive(): void {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
+    this.awaitingPingResp = false;
     this.keepAliveTimer = setInterval(() => {
-      if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (this.awaitingPingResp) {
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.awaitingPingResp = true;
+      try {
         this.ws.send(encodeMqtt311PingReq());
+      } catch {
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
       }
     }, 20_000);
   }

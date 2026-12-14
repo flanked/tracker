@@ -40,6 +40,7 @@ export class MqttConfigPublisher {
   private stopped = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  private awaitingPingResp = false;
   private nextPacketId = 1;
   private pendingPubAcks = new Map<number, () => void>();
 
@@ -134,6 +135,8 @@ export class MqttConfigPublisher {
               this.pendingPubAcks.delete(pkt.packetId);
               resolver();
             }
+          } else if (pkt.type === 'pingresp') {
+            this.awaitingPingResp = false;
           }
         }
       } catch (err) {
@@ -169,10 +172,19 @@ export class MqttConfigPublisher {
 
   private startKeepAlive(): void {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
+    this.awaitingPingResp = false;
     this.keepAliveTimer = setInterval(() => {
-      if (this.connected && this.socket && !this.socket.destroyed) {
-        this.socket.write(encodeMqttPingReq());
+      if (!this.connected || !this.socket || this.socket.destroyed) return;
+      if (this.awaitingPingResp) {
+        this.log?.warn(
+          { host: this.host, port: this.port },
+          'Mosquitto PINGRESP timeout; forcing reconnect',
+        );
+        this.socket.destroy();
+        return;
       }
+      this.awaitingPingResp = true;
+      this.socket.write(encodeMqttPingReq());
     }, 20_000);
     if (typeof this.keepAliveTimer.unref === 'function') {
       this.keepAliveTimer.unref();

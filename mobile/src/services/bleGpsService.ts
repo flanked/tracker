@@ -1,6 +1,10 @@
 import { BleManager, type Device, type Subscription } from 'react-native-ble-plx';
 import { toByteArray } from 'base64-js';
-import { clampSampleRateHz, type TelemetryIngestPayload } from '@tracking/shared';
+import {
+  clampSampleRateHz,
+  computeRetryBackoffMs,
+  type TelemetryIngestPayload,
+} from '@tracking/shared';
 import { parseBleLocationAndSpeed, parseNmeaSentence } from './nmeaParser';
 
 export const BLE_LNS_SERVICE_UUID = '00001819-0000-1000-8000-00805f9b34fb';
@@ -19,8 +23,17 @@ export interface DiscoveredBleDevice {
 export class BleGpsService {
   private manager: BleManager | null = null;
   private activeSub: Subscription | null = null;
+  private disconnectSub: Subscription | null = null;
   private connectedDevice: Device | null = null;
   private simulatorTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private manualDisconnect = false;
+  private lastTarget: {
+    deviceId: string;
+    onTelemetry: (payload: TelemetryIngestPayload) => void;
+    onError: (msg: string) => void;
+  } | null = null;
   private nmeaBuffer = '';
 
   private getManager(): BleManager {
@@ -120,11 +133,51 @@ export class BleGpsService {
   ): Promise<{ deviceId: string; deviceName: string }> {
     this.stopScan();
     await this.disconnect();
+    this.manualDisconnect = false;
+    this.reconnectAttempt = 0;
+    this.lastTarget = { deviceId, onTelemetry, onError };
+    return this.openBleStream(deviceId, onTelemetry, onError);
+  }
 
+  private scheduleBleReconnect(): void {
+    if (this.manualDisconnect || !this.lastTarget || this.reconnectTimer) return;
+    this.reconnectAttempt += 1;
+    const delayMs = computeRetryBackoffMs(this.reconnectAttempt, 2000, 10_000);
+    const target = this.lastTarget;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.manualDisconnect) return;
+      void this.openBleStream(
+        target.deviceId,
+        target.onTelemetry,
+        target.onError,
+      ).catch(() => {
+        this.scheduleBleReconnect();
+      });
+    }, delayMs);
+  }
+
+  private async openBleStream(
+    deviceId: string,
+    onTelemetry: (payload: TelemetryIngestPayload) => void,
+    onError: (msg: string) => void,
+  ): Promise<{ deviceId: string; deviceName: string }> {
     const manager = this.getManager();
     const device = await manager.connectToDevice(deviceId);
     await device.discoverAllServicesAndCharacteristics();
     this.connectedDevice = device;
+    this.reconnectAttempt = 0;
+
+    this.disconnectSub?.remove();
+    this.disconnectSub = device.onDisconnected(() => {
+      this.activeSub?.remove();
+      this.activeSub = null;
+      this.connectedDevice = null;
+      if (!this.manualDisconnect) {
+        onError('BLE GNSS disconnected — reconnecting...');
+        this.scheduleBleReconnect();
+      }
+    });
 
     const deviceName = device.name ?? 'Bluetooth GNSS';
     const services = await device.services();
@@ -237,6 +290,14 @@ export class BleGpsService {
   }
 
   async disconnect(): Promise<void> {
+    this.manualDisconnect = true;
+    this.lastTarget = null;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.disconnectSub?.remove();
+    this.disconnectSub = null;
     this.activeSub?.remove();
     this.activeSub = null;
     this.nmeaBuffer = '';

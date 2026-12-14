@@ -1247,10 +1247,12 @@ export default function App() {
     [],
   );
 
-  // Sync pending offline sessions when returning to foreground + retry while pending
+  // Sync pending offline sessions and immediately reconnect WS/MQTT when returning to foreground
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active' && authTokenRef.current) {
+        clientRef.current.reconnectWebSocketNow();
+        mqttTrackingClientRef.current.reconnectNow();
         void syncPendingRef.current();
       }
     });
@@ -2086,7 +2088,7 @@ export default function App() {
             onSaveBackendHost={(rawHost) => {
               const next = buildEndpointConfigFromHost(
                 rawHost,
-                '8080',
+                '80',
                 config.apiKey,
               );
               applyAndPersistConfig(next);
@@ -2113,14 +2115,24 @@ export default function App() {
             </Text>
           </View>
           <View style={styles.headerRight}>
-            <Text
-              style={[
-                styles.wsBadge,
-                { color: wsConnected ? '#34d399' : '#f87171' },
-              ]}
-            >
-              {wsConnected ? '● LIVE' : '○ OFFLINE'}
-            </Text>
+            <View style={{ alignItems: 'flex-end', gap: 2 }}>
+              <Text
+                style={[
+                  styles.wsBadge,
+                  { color: wsConnected ? '#34d399' : '#f87171' },
+                ]}
+              >
+                {wsConnected ? '● WS LIVE' : '○ WS OFFLINE'}
+              </Text>
+              <Text
+                style={[
+                  styles.wsBadge,
+                  { fontSize: 10, color: mqttConnected ? '#38bdf8' : '#f59e0b' },
+                ]}
+              >
+                {mqttConnected ? '● MQTT' : '○ MQTT'}
+              </Text>
+            </View>
             <TouchableOpacity
               accessibilityLabel="Open profile settings"
               style={styles.avatarButton}

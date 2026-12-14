@@ -26,7 +26,24 @@ export class WebMqttSessionStateClient {
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
   private keepAliveTimer: number | null = null;
+  private awaitingPingResp = false;
   private nextPacketId = 1;
+  private lifecycleBound = false;
+
+  private readonly handleBrowserOnline = () => {
+    if (this.stopped || this.isConnected || this.connecting) return;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.openSocket();
+  };
+
+  private readonly handleVisibilityChange = () => {
+    if (document.visibilityState === 'visible') {
+      this.handleBrowserOnline();
+    }
+  };
 
   private currentUrl = '';
   private currentUserId = '';
@@ -55,6 +72,11 @@ export class WebMqttSessionStateClient {
     this.currentToken = opts.authToken;
     this.onStatusChange = opts.onStatusChange;
     this.onSessionState = opts.onSessionState;
+    if (!this.lifecycleBound && typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleBrowserOnline);
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+      this.lifecycleBound = true;
+    }
     this.openSocket();
   }
 
@@ -62,7 +84,13 @@ export class WebMqttSessionStateClient {
     this.stopped = true;
     this.connected = false;
     this.connecting = false;
+    this.awaitingPingResp = false;
     this.activeSubscribedSessionIds.clear();
+    if (this.lifecycleBound && typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleBrowserOnline);
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+      this.lifecycleBound = false;
+    }
     if (this.keepAliveTimer !== null) {
       window.clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
@@ -207,6 +235,9 @@ export class WebMqttSessionStateClient {
       sock.onmessage = (ev) => {
         if (!(ev.data instanceof ArrayBuffer)) return;
         const decoded = decodeMqtt311ControlPackets(new Uint8Array(ev.data));
+        if (decoded.hasPingResp) {
+          this.awaitingPingResp = false;
+        }
         if (decoded.connAckCode !== null) {
           this.connecting = false;
           if (decoded.connAckCode === 0x00) {
@@ -261,9 +292,26 @@ export class WebMqttSessionStateClient {
     if (this.keepAliveTimer !== null) {
       window.clearInterval(this.keepAliveTimer);
     }
+    this.awaitingPingResp = false;
     this.keepAliveTimer = window.setInterval(() => {
-      if (this.connected && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (this.awaitingPingResp) {
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      this.awaitingPingResp = true;
+      try {
         this.ws.send(encodeMqtt311PingReq());
+      } catch {
+        try {
+          this.ws.close();
+        } catch {
+          // ignore
+        }
       }
     }, 20_000);
   }
