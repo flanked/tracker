@@ -29,14 +29,16 @@ fi
 echo "Linking Phone ($PHONE_SERIAL) <-> Pixel Watch 5 ($WATCH_SERIAL)..."
 # Standard Wear OS Companion port
 "$ADB" -s "$PHONE_SERIAL" forward tcp:5601 tcp:5601 || true
+"$ADB" -s "$WATCH_SERIAL" reverse tcp:5601 tcp:5601 || true
 # Tracking Wear OS Bluetooth-Bridge socket (phone listens on 5609, watch connects to 127.0.0.1:5609)
 "$ADB" -s "$PHONE_SERIAL" forward tcp:5609 tcp:5609
 "$ADB" -s "$WATCH_SERIAL" reverse tcp:5609 tcp:5609
-# Also expose local backend (:8080) to both devices for LTE/direct testing
-"$ADB" -s "$PHONE_SERIAL" reverse tcp:8080 tcp:8080 || true
-"$ADB" -s "$PHONE_SERIAL" reverse tcp:8081 tcp:8081 || true
-"$ADB" -s "$WATCH_SERIAL" reverse tcp:8080 tcp:8080 || true
+# Expose standard HTTP/HTTPS/WS/MQTT ports (80, 443, 8080, 8081, 1883, 8883) to both devices
+for port in 80 443 8080 8081 1883 8883; do
+  "$ADB" -s "$PHONE_SERIAL" reverse "tcp:$port" "tcp:$port" || true
+  "$ADB" -s "$WATCH_SERIAL" reverse "tcp:$port" "tcp:$port" || true
+done
 
 echo "Paired successfully!"
 echo "  Phone ($PHONE_SERIAL) :5609 -> host :5609 -> Watch ($WATCH_SERIAL) :5609"
-echo "  Backend :8080 reversed to both phone and watch."
+echo "  Host ports 80, 443, 8080, 8081, 1883, 8883 reversed to both phone and watch."

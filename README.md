@@ -90,6 +90,21 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:
 ```
 
 ### Starting the Emulator & Running the App
+
+**Quick Start (Pixel Phone + Wear OS Watch paired automatically):**
+```bash
+# Creates (if missing) and boots Pixel_11_Pro + Pixel_Watch_5, reverses ports 80/443/1883/8883/8080/8081,
+# installs/launches the Tracking apps, and links Phone <-> Watch over Bluetooth-bridge ports 5601 & 5609
+npm run android:emulator
+
+# Start/create Pixel phone only (pairs automatically if watch is already running)
+npm run android:emulator:phone
+
+# Force rebuild & reinstall debug APKs on both emulators
+npm run android:emulator -- --build
+```
+
+**Manual Steps:**
 1. **Boot the Android AVD** (`Pixel_11_Pro` on Android 15 / API 35):
    ```bash
    emulator -avd Pixel_11_Pro -no-snapshot-load -gpu auto

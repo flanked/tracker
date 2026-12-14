@@ -110,16 +110,22 @@ async function main() {
 
   // 4. Pair with running phone emulator over ADB BT-bridge ports (5609 + 5601)
   const phoneSerial = listDevices().find((d) => d !== watchSerial);
+  const stdPorts = [80, 443, 8080, 1883, 8883];
   if (phoneSerial) {
     console.log(`Linking phone (${phoneSerial}) <-> watch (${watchSerial})...`);
     run(ADB, ['-s', phoneSerial, 'forward', 'tcp:5609', 'tcp:5609']);
     run(ADB, ['-s', watchSerial, 'reverse', 'tcp:5609', 'tcp:5609']);
     run(ADB, ['-s', phoneSerial, 'forward', 'tcp:5601', 'tcp:5601']);
     run(ADB, ['-s', watchSerial, 'reverse', 'tcp:5601', 'tcp:5601']);
-    run(ADB, ['-s', watchSerial, 'reverse', 'tcp:8080', 'tcp:8080']);
+    for (const p of stdPorts) {
+      try { run(ADB, ['-s', phoneSerial, 'reverse', `tcp:${p}`, `tcp:${p}`]); } catch {}
+      try { run(ADB, ['-s', watchSerial, 'reverse', `tcp:${p}`, `tcp:${p}`]); } catch {}
+    }
   } else {
-    console.log('No phone emulator detected; exposing backend port 8080 directly to watch.');
-    run(ADB, ['-s', watchSerial, 'reverse', 'tcp:8080', 'tcp:8080']);
+    console.log('No phone emulator detected; exposing standard host ports (80, 443, 8080, 1883, 8883) directly to watch.');
+    for (const p of stdPorts) {
+      try { run(ADB, ['-s', watchSerial, 'reverse', `tcp:${p}`, `tcp:${p}`]); } catch {}
+    }
   }
 
   // 5. Install and launch Wear OS app
