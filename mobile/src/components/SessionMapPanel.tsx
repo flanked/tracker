@@ -75,7 +75,7 @@ export function SessionMapPanel({
   const [followLive, setFollowLive] = useState(true);
   const [sliderValue, setSliderValue] = useState(1000);
   const [playing, setPlaying] = useState(false);
-  const [layerMode, setLayerMode] = useState<MapLayerMode>('track');
+  const [layerMode, setLayerMode] = useState<MapLayerMode>('positions');
   const [liveClockMs, setLiveClockMs] = useState(() => Date.now());
   const [speedWindowSeconds, setSpeedWindowSeconds] = useState<number>(
     DEFAULT_SPEED_WINDOW_SECONDS,
@@ -89,10 +89,10 @@ export function SessionMapPanel({
   const allTracks = sessionDetail?.tracks ?? [];
   const isActive = openedSession?.status === 'active';
 
-  // Default layer: 'positions' (Players) when session is active; 'track' otherwise
+  // Default layer: always start on 'positions' (Live participant locations)
   useEffect(() => {
-    setLayerMode(isActive ? 'positions' : 'track');
-  }, [selectedSessionId, sessionDetail?.session.id, isActive]);
+    setLayerMode('positions');
+  }, [selectedSessionId, sessionDetail?.session.id]);
 
   // Grow timeline end time as active event progresses
   useEffect(() => {

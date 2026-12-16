@@ -202,10 +202,10 @@ export function PublicShareKioskPage({
     void fetchSnapshot(true);
   }, [fetchSnapshot]);
 
-  // Default layer mode: Live Pins for active events, Track replay for ended events
+  // Default layer mode: Live participant positions for all sessions
   useEffect(() => {
     if (!data || layerInitialized) return;
-    setLayerMode(data.session.status === 'active' ? 'positions' : 'track');
+    setLayerMode('positions');
     setIsLiveReplay(data.session.status === 'active');
     setSliderValue(1000);
     setLayerInitialized(true);

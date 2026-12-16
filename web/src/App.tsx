@@ -200,7 +200,7 @@ function PortalApp() {
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
   const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>(null);
   const [hoveredParticipantId, setHoveredParticipantId] = useState<string | null>(null);
-  const [layerMode, setLayerMode] = useState<MapLayerMode>('track');
+  const [layerMode, setLayerMode] = useState<MapLayerMode>('positions');
   const [speedWindowSeconds, setSpeedWindowSeconds] = useState<number>(
     DEFAULT_SPEED_WINDOW_SECONDS,
   );
@@ -706,7 +706,7 @@ function PortalApp() {
             activeUserInSession ? user.id : (res.tracks[0]?.userId ?? null),
           );
           const isActive = res.session.status === 'active';
-          setLayerMode(isActive ? 'positions' : 'track');
+          setLayerMode('positions');
           setIsLiveMode(isActive);
           setSliderValue(1000);
           if (isActive) {
