@@ -36,6 +36,8 @@ import {
   type RegisterRequest,
   type RevokeDeviceTokenResponse,
   type SessionDetailResponse,
+  type SessionFeedQuery,
+  type SessionFeedResponse,
   type SessionFilterScope,
   type SessionStateMqttMessage,
   type SocialUserSummary,
@@ -110,7 +112,7 @@ import {
 } from './src/services/trackingFifoManager';
 import { LoginPanel } from './src/components/LoginPanel';
 import { TrackControlPanel } from './src/components/TrackControlPanel';
-import { UpcomingEventsPanel } from './src/components/UpcomingEventsPanel';
+import { EventsFeedPanel } from './src/components/EventsFeedPanel';
 import { SessionMapPanel } from './src/components/SessionMapPanel';
 import { DeviceScannerPanel } from './src/components/DeviceScannerPanel';
 import { SettingsPanel } from './src/components/SettingsPanel';
@@ -118,7 +120,7 @@ import { ProfileSettingsModal } from './src/components/ProfileSettingsModal';
 import { EditEventModal } from './src/components/EditEventModal';
 import { FollowedUserEventsModal } from './src/components/FollowedUserEventsModal';
 
-type TabKey = 'map' | 'upcoming' | 'track' | 'devices' | 'settings';
+type TabKey = 'events' | 'track' | 'devices' | 'settings';
 
 function parseInviteToken(rawUrlOrToken: string): string | null {
   const trimmed = rawUrlOrToken.trim();
@@ -129,7 +131,11 @@ function parseInviteToken(rawUrlOrToken: string): string | null {
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>('map');
+  const [activeTab, setActiveTab] = useState<TabKey>('events');
+  const [feedRefreshKey, setFeedRefreshKey] = useState(0);
+  const [starOverrides, setStarOverrides] = useState<
+    Record<string, { starred: boolean; tags?: string[] }>
+  >({});
   const [config, setConfig] = useState<EndpointConfig>(DEFAULT_ENDPOINT_CONFIG);
   const [user, setUser] = useState<UserProfile | null>(null);
   const [rememberedSession, setRememberedSession] = useState(false);
@@ -380,13 +386,133 @@ export default function App() {
         (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
       );
       setSessions(list);
-      setSelectedSessionId((prev) => prev ?? list[0]?.id ?? null);
     } catch {
       setSessions(local);
-      setSelectedSessionId((prev) => prev ?? local[0]?.id ?? null);
     }
+    setFeedRefreshKey((k) => k + 1);
     await refreshPendingUploadCount();
   }, [refreshPendingUploadCount]);
+
+  const handleCloseSession = useCallback(() => {
+    if (selectedSessionIdRef.current) {
+      clientRef.current.unsubscribeLiveSession(selectedSessionIdRef.current);
+    }
+    setSelectedSessionId(null);
+    setSessionDetail(null);
+    setIsLiveMode(false);
+  }, []);
+
+  const handleQuerySessions = useCallback(
+    async (query: SessionFeedQuery): Promise<SessionFeedResponse> => {
+      try {
+        const res = await clientRef.current.querySessions(query);
+        // On page 0 with no starred/search filter, prepend any offline-only local sessions
+        if ((query.offset ?? 0) === 0 && !query.starredOnly && !query.search && !query.dateFrom) {
+          const localOnly = (await loadLocalSessions()).filter((s) =>
+            s.id.startsWith('local-'),
+          );
+          if (localOnly.length > 0) {
+            const seen = new Set(res.sessions.map((s) => s.id));
+            const extras = localOnly.filter((s) => !seen.has(s.id));
+            return {
+              ...res,
+              sessions: [...extras, ...res.sessions],
+              total: res.total + extras.length,
+            };
+          }
+        }
+        return res;
+      } catch {
+        const local = await loadLocalSessions();
+        const filtered = local.filter((s) => {
+          if (query.starredOnly && !s.starred) return false;
+          if (query.search) {
+            const q = query.search.toLowerCase();
+            if (
+              !s.locationName.toLowerCase().includes(q) &&
+              !s.activityType.toLowerCase().includes(q) &&
+              !s.startedAt.toLowerCase().includes(q)
+            ) {
+              return false;
+            }
+          }
+          return true;
+        });
+        const offset = query.offset ?? 0;
+        const limit = query.limit ?? 15;
+        const slice = filtered.slice(offset, offset + limit);
+        return {
+          sessions: slice,
+          total: filtered.length,
+          hasMore: offset + slice.length < filtered.length,
+          nextOffset: offset + slice.length,
+        };
+      }
+    },
+    [],
+  );
+
+  const handleToggleStarSession = useCallback(
+    async (session: TrackingSession) => {
+      if (session.id.startsWith('local-')) return;
+      const currentStarred =
+        starOverrides[session.id]?.starred ?? Boolean(session.starred);
+      const optimisticStarred = !currentStarred;
+      const baseTags = (session.tags ?? []).filter((t) => t !== 'starred');
+      const optimisticTags = optimisticStarred
+        ? [...baseTags, 'starred']
+        : baseTags;
+
+      setStarOverrides((prev) => ({
+        ...prev,
+        [session.id]: { starred: optimisticStarred, tags: optimisticTags },
+      }));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === session.id
+            ? { ...s, starred: optimisticStarred, tags: optimisticTags }
+            : s,
+        ),
+      );
+      setSessionDetail((prev) =>
+        prev && prev.session.id === session.id
+          ? {
+              ...prev,
+              session: {
+                ...prev.session,
+                starred: optimisticStarred,
+                tags: optimisticTags,
+              },
+            }
+          : prev,
+      );
+
+      try {
+        const res = await clientRef.current.toggleSessionStar(
+          session.id,
+          optimisticStarred,
+        );
+        setStarOverrides((prev) => ({
+          ...prev,
+          [res.session.id]: { starred: res.starred, tags: res.session.tags },
+        }));
+        setSessions((prev) =>
+          prev.map((s) => (s.id === res.session.id ? res.session : s)),
+        );
+        setSessionDetail((prev) =>
+          prev && prev.session.id === res.session.id
+            ? { ...prev, session: res.session }
+            : prev,
+        );
+      } catch {
+        setStarOverrides((prev) => ({
+          ...prev,
+          [session.id]: { starred: currentStarred, tags: session.tags },
+        }));
+      }
+    },
+    [starOverrides],
+  );
 
   /**
    * Checks locally stored completed sessions (`status === 'stopped'`) that were not
@@ -1223,6 +1349,7 @@ export default function App() {
           setSelectedSessionId((prev) =>
             prev === deletedSessionId ? null : prev,
           );
+          setFeedRefreshKey((k) => k + 1);
           if (activeSessionRef.current?.id === deletedSessionId) {
             stopActiveInputStreams(true);
             setActiveSession(null);
@@ -1641,7 +1768,8 @@ export default function App() {
     setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
 
     if (created.status === 'scheduled') {
-      setActiveTab('upcoming');
+      setFeedRefreshKey((k) => k + 1);
+      setActiveTab('events');
       return;
     }
 
@@ -1791,8 +1919,8 @@ export default function App() {
       setPendingInviteToken(null);
       await refreshSessions();
       if (joined.status === 'scheduled') {
-        setSelectedSessionId(joined.id);
-        setActiveTab('upcoming');
+        setSelectedSessionId(null);
+        setActiveTab('events');
         return;
       }
       setActiveSession(joined);
@@ -2014,6 +2142,7 @@ export default function App() {
     setSessionDetail((prev) =>
       prev && prev.session.id === updated.id ? { ...prev, session: updated } : prev,
     );
+    setFeedRefreshKey((k) => k + 1);
   };
 
   const handleDeleteEvent = async (sessionId: string) => {
@@ -2021,14 +2150,10 @@ export default function App() {
       await clientRef.current.deleteSession(sessionId);
     }
     await removeLocalSession(sessionId);
-    setSessions((prev) => {
-      const remaining = prev.filter((s) => s.id !== sessionId);
-      setSelectedSessionId((curr) =>
-        curr === sessionId ? (remaining[0]?.id ?? null) : curr,
-      );
-      return remaining;
-    });
+    setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+    setSelectedSessionId((curr) => (curr === sessionId ? null : curr));
     setSessionDetail((prev) => (prev?.session.id === sessionId ? null : prev));
+    setFeedRefreshKey((k) => k + 1);
     await refreshPendingUploadCount();
   };
 
@@ -2215,7 +2340,7 @@ export default function App() {
           onClose={() => setFollowedModalVisible(false)}
           onSelectSession={(session) => {
             setSelectedSessionId(session.id);
-            setActiveTab('map');
+            setActiveTab('events');
           }}
         />
 
@@ -2246,15 +2371,26 @@ export default function App() {
         )}
 
         <View style={styles.body}>
-          {activeTab === 'upcoming' && (
-            <UpcomingEventsPanel
+          {activeTab === 'events' && !selectedSessionId && (
+            <EventsFeedPanel
               currentUserId={user.id}
+              isCurrentUserSuperuser={isSuperuser(user)}
               followingUserIds={following.map((f) => f.userId)}
               filterScope={sessionFilterScope}
               onChangeFilterScope={setSessionFilterScope}
-              sessions={sessions}
               autoStartStopEvents={Boolean(user.autoStartStopEvents)}
-              activeSessionId={activeSession?.id ?? null}
+              refreshKey={feedRefreshKey}
+              starOverrides={starOverrides}
+              onQuerySessions={handleQuerySessions}
+              onSessionsLoaded={(loaded) => {
+                setSessions((prev) => {
+                  const map = new Map(prev.map((s) => [s.id, s]));
+                  for (const s of loaded) map.set(s.id, s);
+                  return Array.from(map.values());
+                });
+              }}
+              onSelectSession={(sessionId) => setSelectedSessionId(sessionId)}
+              onToggleStar={(sess) => void handleToggleStarSession(sess)}
               onStartScheduledEvent={(session) => {
                 void handleStartScheduledEvent(session);
                 setActiveTab('track');
@@ -2274,13 +2410,54 @@ export default function App() {
                 void handleOpenFollowedUserEvents(uid)
               }
               onOpenEventMenu={(session) => setEditingSession(session)}
-              onViewOnMap={(sessionId) => {
-                setSelectedSessionId(sessionId);
-                setActiveTab('map');
-              }}
               onRefresh={() => {
                 void syncPendingLocalSessions();
                 void refreshSessions();
+              }}
+            />
+          )}
+
+          {activeTab === 'events' && selectedSessionId && (
+            <SessionMapPanel
+              currentUserId={user.id}
+              isCurrentUserSuperuser={isSuperuser(user)}
+              followingUserIds={following.map((f) => f.userId)}
+              selectedSessionId={selectedSessionId}
+              sessionDetail={sessionDetail}
+              activeSessionId={activeSession?.id ?? null}
+              locallyStoppedSessionIds={new Set(Object.keys(locallyStoppedSessions))}
+              userWidgetMinimized={userWidgetMinimized}
+              onToggleUserWidgetMinimized={handleToggleUserWidgetMinimized}
+              onStopLocalTracking={() => void handleStopTracking()}
+              onResumeLocalTracking={(sess) => void handleResumeTracking(sess)}
+              onEndEvent={(sess) => void handleEndEvent(sess)}
+              isLiveMode={isLiveMode}
+              onActivateLive={() => {
+                if (!selectedSessionId) return;
+                setIsLiveMode(true);
+                clientRef.current.subscribeLiveSession(selectedSessionId);
+              }}
+              onScrubAwayFromLive={() => {
+                setIsLiveMode(false);
+                clientRef.current.unsubscribeLiveSession(
+                  selectedSessionId ?? undefined,
+                );
+              }}
+              onCloseSession={handleCloseSession}
+              onToggleStar={(sess) => void handleToggleStarSession(sess)}
+              onToggleFollow={(targetId) => void handleToggleFollowUser(targetId)}
+              onClaimTracker={handleClaimTracker}
+              onOpenFollowedUserEvents={(uid) =>
+                void handleOpenFollowedUserEvents(uid)
+              }
+              onOpenEventMenu={(session) => setEditingSession(session)}
+              onRefresh={() => {
+                void syncPendingLocalSessions();
+                void refreshSessions();
+                if (selectedSessionId) {
+                  void loadSelectedSessionDetail(selectedSessionId);
+                }
+                void refreshSocial();
               }}
             />
           )}
@@ -2325,50 +2502,6 @@ export default function App() {
                   .then((updated) => setActiveSession(updated));
               }}
               onOpenDevicesTab={() => setActiveTab('devices')}
-            />
-          )}
-
-          {activeTab === 'map' && (
-            <SessionMapPanel
-              currentUserId={user.id}
-              isCurrentUserSuperuser={isSuperuser(user)}
-              followingUserIds={following.map((f) => f.userId)}
-              filterScope={sessionFilterScope}
-              onChangeFilterScope={setSessionFilterScope}
-              sessions={sessions}
-              selectedSessionId={selectedSessionId}
-              sessionDetail={sessionDetail}
-              activeSessionId={activeSession?.id ?? null}
-              locallyStoppedSessionIds={new Set(Object.keys(locallyStoppedSessions))}
-              userWidgetMinimized={userWidgetMinimized}
-              onToggleUserWidgetMinimized={handleToggleUserWidgetMinimized}
-              onStopLocalTracking={() => void handleStopTracking()}
-              onResumeLocalTracking={(sess) => void handleResumeTracking(sess)}
-              onEndEvent={(sess) => void handleEndEvent(sess)}
-              isLiveMode={isLiveMode}
-              onActivateLive={() => {
-                if (!selectedSessionId) return;
-                setIsLiveMode(true);
-                clientRef.current.subscribeLiveSession(selectedSessionId);
-              }}
-              onScrubAwayFromLive={() => {
-                setIsLiveMode(false);
-                clientRef.current.unsubscribeLiveSession(
-                  selectedSessionId ?? undefined,
-                );
-              }}
-              onSelectSession={setSelectedSessionId}
-              onToggleFollow={(targetId) => void handleToggleFollowUser(targetId)}
-              onClaimTracker={handleClaimTracker}
-              onOpenFollowedUserEvents={(uid) =>
-                void handleOpenFollowedUserEvents(uid)
-              }
-              onOpenEventMenu={(session) => setEditingSession(session)}
-              onRefresh={() => {
-                void syncPendingLocalSessions();
-                void refreshSessions();
-                void refreshSocial();
-              }}
             />
           )}
 
@@ -2466,19 +2599,9 @@ export default function App() {
         <View style={styles.tabBar}>
           {(
             [
-              { key: 'map', label: 'MAP' },
               {
-                key: 'upcoming',
-                label: `UPCOMING (${
-                  getUpcomingSessionsOrdered(
-                    filterSessionsByScope(
-                      sessions,
-                      user.id,
-                      following.map((f) => f.userId),
-                      sessionFilterScope,
-                    ),
-                  ).length
-                })`,
+                key: 'events',
+                label: selectedSessionId ? 'EVENTS (MAP)' : 'EVENTS',
               },
               { key: 'track', label: 'TRACK' },
               { key: 'devices', label: 'DEVICES' },
@@ -2489,7 +2612,13 @@ export default function App() {
               key={tab.key}
               accessibilityLabel={`Tab ${tab.key}`}
               style={[styles.tabItem, activeTab === tab.key && styles.tabItemActive]}
-              onPress={() => setActiveTab(tab.key)}
+              onPress={() => {
+                if (tab.key === 'events' && activeTab === 'events' && selectedSessionId) {
+                  handleCloseSession();
+                } else {
+                  setActiveTab(tab.key);
+                }
+              }}
             >
               <Text
                 numberOfLines={1}

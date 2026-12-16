@@ -22,8 +22,11 @@ import {
   RegisterRequest,
   RevokeDeviceTokenResponse,
   SessionDetailResponse,
+  SessionFeedQuery,
+  SessionFeedResponse,
   SessionShareLink,
   SocialUserSummary,
+  ToggleSessionStarResponse,
   TrackingSession,
   UpdateDeviceProfileRequest,
   UpdateProfileRequest,
@@ -127,8 +130,47 @@ export const webApi = {
     );
   },
 
-  listSessions(token: string): Promise<{ sessions: TrackingSession[] }> {
-    return requestJson<{ sessions: TrackingSession[] }>('/api/v1/sessions', {}, token);
+  listSessions(token: string): Promise<SessionFeedResponse> {
+    return requestJson<SessionFeedResponse>('/api/v1/sessions', {}, token);
+  },
+
+  querySessions(
+    token: string,
+    query: SessionFeedQuery = {},
+  ): Promise<SessionFeedResponse> {
+    const params = new URLSearchParams();
+    if (query.scope) params.set('scope', query.scope);
+    if (query.search && query.search.trim()) params.set('search', query.search.trim());
+    if (query.starredOnly) params.set('starredOnly', 'true');
+    if (query.date) params.set('date', query.date);
+    if (typeof query.tzOffsetMinutes === 'number') {
+      params.set('tzOffsetMinutes', String(query.tzOffsetMinutes));
+    }
+    if (query.dateFrom) params.set('dateFrom', query.dateFrom);
+    if (query.dateTo) params.set('dateTo', query.dateTo);
+    if (typeof query.limit === 'number') params.set('limit', String(query.limit));
+    if (typeof query.offset === 'number') params.set('offset', String(query.offset));
+    const qs = params.toString();
+    return requestJson<SessionFeedResponse>(
+      `/api/v1/sessions${qs ? `?${qs}` : ''}`,
+      {},
+      token,
+    );
+  },
+
+  toggleSessionStar(
+    token: string,
+    sessionId: string,
+    starred?: boolean,
+  ): Promise<ToggleSessionStarResponse> {
+    return requestJson<ToggleSessionStarResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/star`,
+      {
+        method: 'POST',
+        body: JSON.stringify(starred === undefined ? {} : { starred }),
+      },
+      token,
+    );
   },
 
   getSessionDetail(token: string, sessionId: string): Promise<SessionDetailResponse> {

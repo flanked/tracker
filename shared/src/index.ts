@@ -312,7 +312,46 @@ export interface TrackingSession {
   trackerClaims?: Record<string, SessionTrackerClaim>;
   /** User Device Profile IDs attached to this session for automatic MQTT tracker routing */
   deviceProfileIds?: string[];
+  /**
+   * Non-user-entered tags attached to this session (e.g. system tags and 'starred'
+   * when starred by the viewing user). Users cannot type custom tags directly.
+   */
+  tags?: string[];
+  /** True when the currently authenticated user has starred this session. */
+  starred?: boolean;
   updatedAt: string;
+}
+
+export const SESSION_TAG_STARRED = 'starred' as const;
+
+export interface SessionFeedQuery {
+  scope?: SessionFilterScope;
+  /** Search by event name, activity, host, or date (e.g. "2026-12-16", "Dec 16", "Soccer") */
+  search?: string;
+  /** When true, return only sessions starred by the current user */
+  starredOnly?: boolean;
+  /** Filter to a single local calendar day (YYYY-MM-DD) */
+  date?: string;
+  /** Timezone offset in minutes from `new Date().getTimezoneOffset()` for local `date` boundaries */
+  tzOffsetMinutes?: number;
+  /** Inclusive ISO timestamp lower bound (used by Calendar month view) */
+  dateFrom?: string;
+  /** Inclusive ISO timestamp upper bound (used by Calendar month view) */
+  dateTo?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface SessionFeedResponse {
+  sessions: TrackingSession[];
+  total: number;
+  hasMore: boolean;
+  nextOffset: number;
+}
+
+export interface ToggleSessionStarResponse {
+  session: TrackingSession;
+  starred: boolean;
 }
 
 export interface DeviceProfile {
@@ -2215,6 +2254,182 @@ export function computeSessionLeaderboardMetrics(
     fastestMovingPace: buildTopEntries((p) => p.movingPaceMps, 'm/s'),
     participants,
   };
+}
+
+/**
+ * Returns the primary date of a session for feed ordering and calendar placement:
+ * scheduled events use `scheduledStartAt` if present; otherwise `startedAt`.
+ */
+export function getSessionEffectiveDate(
+  session: Pick<TrackingSession, 'status' | 'scheduledStartAt' | 'startedAt'>,
+): Date {
+  const iso =
+    session.status === 'scheduled' && session.scheduledStartAt
+      ? session.scheduledStartAt
+      : session.startedAt;
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? new Date(session.startedAt) : d;
+}
+
+/**
+ * Formats a Date or ISO string into a local `YYYY-MM-DD` calendar key.
+ */
+export function toLocalDateKey(input: Date | string): string {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(d.getTime())) return '';
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export interface ParsedDateRange {
+  start: Date;
+  end: Date;
+}
+
+const MONTH_NAME_MAP: Record<string, number> = {
+  jan: 0,
+  january: 0,
+  feb: 1,
+  february: 1,
+  mar: 2,
+  march: 2,
+  apr: 3,
+  april: 3,
+  may: 4,
+  jun: 5,
+  june: 5,
+  jul: 6,
+  july: 6,
+  aug: 7,
+  august: 7,
+  sep: 8,
+  sept: 8,
+  september: 8,
+  oct: 9,
+  october: 9,
+  nov: 10,
+  november: 10,
+  dec: 11,
+  december: 11,
+};
+
+/**
+ * Parses common human-entered date search queries (e.g. "2026-12-16", "2026-12",
+ * "12/16/2026", "12/16", "Dec 16", "Dec 16, 2026", "December 2026") into an
+ * inclusive UTC Date range adjusted by `tzOffsetMinutes` (from `Date#getTimezoneOffset()`).
+ * Returns null if the query is not recognizable as a date.
+ */
+export function parseSearchDateRange(
+  rawQuery: string,
+  tzOffsetMinutes = 0,
+  referenceNow: Date = new Date(),
+): ParsedDateRange | null {
+  const q = rawQuery.trim();
+  if (!q) return null;
+
+  const offsetMs = Number.isFinite(tzOffsetMinutes) ? tzOffsetMinutes * 60_000 : 0;
+  const makeLocalRange = (
+    year: number,
+    monthIndex: number,
+    dayStart: number,
+    dayEnd: number,
+  ): ParsedDateRange | null => {
+    if (monthIndex < 0 || monthIndex > 11) return null;
+    if (dayStart < 1 || dayStart > 31 || dayEnd < 1 || dayEnd > 31) return null;
+    const startUtc = Date.UTC(year, monthIndex, dayStart, 0, 0, 0, 0) + offsetMs;
+    const endUtc = Date.UTC(year, monthIndex, dayEnd, 23, 59, 59, 999) + offsetMs;
+    const start = new Date(startUtc);
+    const end = new Date(endUtc);
+    if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+    return { start, end };
+  };
+
+  // YYYY-MM-DD
+  const isoDay = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(q);
+  if (isoDay) {
+    return makeLocalRange(Number(isoDay[1]), Number(isoDay[2]) - 1, Number(isoDay[3]), Number(isoDay[3]));
+  }
+
+  // YYYY-MM
+  const isoMonth = /^(\d{4})-(\d{1,2})$/.exec(q);
+  if (isoMonth) {
+    const y = Number(isoMonth[1]);
+    const m = Number(isoMonth[2]) - 1;
+    const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+    return makeLocalRange(y, m, 1, lastDay);
+  }
+
+  // M/D/YYYY or M-D-YYYY or M/D
+  const slashDay = /^(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?$/.exec(q);
+  if (slashDay) {
+    const m = Number(slashDay[1]) - 1;
+    const d = Number(slashDay[2]);
+    let y = referenceNow.getUTCFullYear();
+    if (slashDay[3]) {
+      y = slashDay[3].length === 2 ? 2000 + Number(slashDay[3]) : Number(slashDay[3]);
+    }
+    return makeLocalRange(y, m, d, d);
+  }
+
+  // "Dec 16", "Dec 16, 2026", "December 16 2026"
+  const monthDay = /^([a-zA-Z]+)\s+(\d{1,2})(?:[,\s]+(\d{4}))?$/.exec(q);
+  if (monthDay) {
+    const m = MONTH_NAME_MAP[monthDay[1].toLowerCase()];
+    if (m !== undefined) {
+      const d = Number(monthDay[2]);
+      const y = monthDay[3] ? Number(monthDay[3]) : referenceNow.getUTCFullYear();
+      return makeLocalRange(y, m, d, d);
+    }
+  }
+
+  // "Dec 2026" or "December"
+  const monthYear = /^([a-zA-Z]+)(?:\s+(\d{4}))?$/.exec(q);
+  if (monthYear) {
+    const m = MONTH_NAME_MAP[monthYear[1].toLowerCase()];
+    if (m !== undefined) {
+      const y = monthYear[2] ? Number(monthYear[2]) : referenceNow.getUTCFullYear();
+      const lastDay = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+      return makeLocalRange(y, m, 1, lastDay);
+    }
+  }
+
+  return null;
+}
+
+export interface CalendarGridDay {
+  date: Date;
+  dateKey: string;
+  dayNumber: number;
+  inCurrentMonth: boolean;
+  isToday: boolean;
+}
+
+/**
+ * Generates a 42-cell (6-week, Sun..Sat) calendar grid for the given local month.
+ */
+export function buildCalendarMonthGrid(
+  year: number,
+  monthIndex: number,
+  today: Date = new Date(),
+): CalendarGridDay[] {
+  const firstOfMonth = new Date(year, monthIndex, 1);
+  const startWeekday = firstOfMonth.getDay(); // 0=Sun..6=Sat
+  const todayKey = toLocalDateKey(today);
+  const cells: CalendarGridDay[] = [];
+  for (let i = 0; i < 42; i += 1) {
+    const d = new Date(year, monthIndex, 1 - startWeekday + i);
+    const key = toLocalDateKey(d);
+    cells.push({
+      date: d,
+      dateKey: key,
+      dayNumber: d.getDate(),
+      inCurrentMonth: d.getMonth() === monthIndex && d.getFullYear() === year,
+      isToday: key === todayKey,
+    });
+  }
+  return cells;
 }
 
 export * from './kalman.js';

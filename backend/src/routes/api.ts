@@ -821,11 +821,78 @@ export function registerApiRoutes(
   app.get('/api/v1/sessions', async (request, reply) => {
     const user = await requireUser(auth, request, reply);
     if (!user) return;
-    const query = request.query as { scope?: string };
+    const query = request.query as {
+      scope?: string;
+      search?: string;
+      starredOnly?: string;
+      date?: string;
+      tzOffsetMinutes?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      limit?: string;
+      offset?: string;
+    };
     const scope = query.scope === 'mine' ? 'mine' : 'all';
+    const starredOnly =
+      query.starredOnly === 'true' || query.starredOnly === '1';
+    const parsedLimit = query.limit !== undefined ? Number(query.limit) : undefined;
+    const parsedOffset = query.offset !== undefined ? Number(query.offset) : undefined;
+    const parsedTzOffset =
+      query.tzOffsetMinutes !== undefined ? Number(query.tzOffsetMinutes) : undefined;
+
     const followingIds = await social.getFollowingUserIds(user.id);
-    const sessions = await tracking.listSessionsForUser(user, followingIds, scope);
-    return { sessions };
+    const result = await tracking.querySessionsFeedForUser(user, followingIds, {
+      scope,
+      search: query.search,
+      starredOnly,
+      date: query.date,
+      tzOffsetMinutes:
+        parsedTzOffset !== undefined && Number.isFinite(parsedTzOffset)
+          ? parsedTzOffset
+          : undefined,
+      dateFrom: query.dateFrom,
+      dateTo: query.dateTo,
+      limit:
+        parsedLimit !== undefined && Number.isFinite(parsedLimit)
+          ? parsedLimit
+          : undefined,
+      offset:
+        parsedOffset !== undefined && Number.isFinite(parsedOffset)
+          ? parsedOffset
+          : undefined,
+    });
+    return result;
+  });
+
+  app.post('/api/v1/sessions/:sessionId/star', async (request, reply) => {
+    const user = await requireUser(auth, request, reply);
+    if (!user) return;
+    const { sessionId } = request.params as { sessionId: string };
+    const parsed = z
+      .object({ starred: z.boolean().optional() })
+      .safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid star toggle payload' });
+    }
+    try {
+      const followingIds = await social.getFollowingUserIds(user.id);
+      const result = await tracking.toggleSessionStar(
+        sessionId,
+        user,
+        followingIds,
+        parsed.data.starred,
+      );
+      return result;
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to update session star';
+      const code = message.includes('Forbidden')
+        ? 403
+        : message.includes('not found')
+          ? 404
+          : 400;
+      return reply.code(code).send({ error: message });
+    }
   });
 
   app.get('/api/v1/sessions/:sessionId', async (request, reply) => {

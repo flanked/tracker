@@ -3,7 +3,6 @@ import {
   ACTIVITY_TYPES,
   canUserClaimTracker,
   DEFAULT_SPEED_WINDOW_SECONDS,
-  filterSessionsByScope,
   formatGenderLabel,
   formatRelativeEventTime,
   formatSourceLabel,
@@ -49,6 +48,7 @@ import { SpeedTelemetryCard } from './components/SpeedTelemetryCard';
 import { SuperuserCatalogTab } from './components/SuperuserCatalogTab';
 import { ShareLinkModal } from './components/ShareLinkModal';
 import { PublicShareKioskPage } from './components/PublicShareKioskPage';
+import { SessionsFeedView } from './components/SessionsFeedView';
 import { WebMqttSessionStateClient } from './mqttClient';
 
 const TOKEN_STORAGE_KEY = 'tracking_web_token';
@@ -156,6 +156,10 @@ function PortalApp() {
   const [invitePreview, setInvitePreview] = useState<EventPreview | null>(null);
 
   const [sessions, setSessions] = useState<TrackingSession[]>([]);
+  const [feedRefreshKey, setFeedRefreshKey] = useState(0);
+  const [starOverrides, setStarOverrides] = useState<
+    Record<string, { starred: boolean; tags?: string[] }>
+  >({});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SessionDetailResponse | null>(null);
   const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>(null);
@@ -254,6 +258,7 @@ function PortalApp() {
             msg.startedByName && msg.startedByName !== 'auto'
               ? msg.startedByName
               : 'scheduled auto-start';
+          setFeedRefreshKey((k) => k + 1);
           setStatusMessage(`MQTT: "${label}" is now active (started by ${byLabel}).`);
           return;
         }
@@ -290,6 +295,7 @@ function PortalApp() {
             setIsLiveMode(false);
             socketCtrlRef.current?.unsubscribeLive(msg.sessionId);
           }
+          setFeedRefreshKey((k) => k + 1);
           const byLabel =
             msg.endedByName && msg.endedByName !== 'auto'
               ? msg.endedByName
@@ -362,6 +368,7 @@ function PortalApp() {
         );
         setIsLiveMode(false);
         socketCtrlRef.current?.unsubscribeLive(sessionId);
+        setFeedRefreshKey((k) => k + 1);
         setStatusMessage(
           `Ended event "${res.session.locationName}" and notified all participants.`,
         );
@@ -379,7 +386,6 @@ function PortalApp() {
   const [playing, setPlaying] = useState(false);
 
   // Public event creation & join-by-token forms
-  const [sidebarTab, setSidebarTab] = useState<'all' | 'upcoming'>('all');
   const [sessionFilterScope, setSessionFilterScope] =
     useState<SessionFilterScope>('all');
   const [followedModalData, setFollowedModalData] =
@@ -402,8 +408,7 @@ function PortalApp() {
   const [eventInvitesText, setEventInvitesText] = useState('');
   const [additionalInviteEmail, setAdditionalInviteEmail] = useState('');
 
-  // Creator Event Menu & Edit/Delete modal
-  const [openMenuSessionId, setOpenMenuSessionId] = useState<string | null>(null);
+  // Creator Event Edit/Delete modal
   const [editingSession, setEditingSession] = useState<TrackingSession | null>(
     null,
   );
@@ -432,10 +437,86 @@ function PortalApp() {
       (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
     );
     setSessions(sorted);
-    setSelectedId((prev) =>
-      prev && sorted.some((s) => s.id === prev) ? prev : (sorted[0]?.id ?? null),
-    );
+    setFeedRefreshKey((k) => k + 1);
   }, []);
+
+  const handleCloseSession = useCallback(() => {
+    if (selectedIdRef.current) {
+      socketCtrlRef.current?.unsubscribeLive(selectedIdRef.current);
+    }
+    setSelectedId(null);
+    setDetail(null);
+    setPlaying(false);
+    setIsLiveMode(false);
+    setClaimError(null);
+  }, []);
+
+  const handleToggleStarSession = useCallback(
+    async (session: TrackingSession) => {
+      if (!token) return;
+      const currentStarred =
+        starOverrides[session.id]?.starred ?? Boolean(session.starred);
+      const optimisticStarred = !currentStarred;
+      const baseTags = (session.tags ?? []).filter((t) => t !== 'starred');
+      const optimisticTags = optimisticStarred
+        ? [...baseTags, 'starred']
+        : baseTags;
+
+      setStarOverrides((prev) => ({
+        ...prev,
+        [session.id]: { starred: optimisticStarred, tags: optimisticTags },
+      }));
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === session.id
+            ? { ...s, starred: optimisticStarred, tags: optimisticTags }
+            : s,
+        ),
+      );
+      setDetail((prev) =>
+        prev && prev.session.id === session.id
+          ? {
+              ...prev,
+              session: {
+                ...prev.session,
+                starred: optimisticStarred,
+                tags: optimisticTags,
+              },
+            }
+          : prev,
+      );
+
+      try {
+        const res = await webApi.toggleSessionStar(
+          token,
+          session.id,
+          optimisticStarred,
+        );
+        setStarOverrides((prev) => ({
+          ...prev,
+          [res.session.id]: { starred: res.starred, tags: res.session.tags },
+        }));
+        setSessions((prev) =>
+          prev.map((s) => (s.id === res.session.id ? res.session : s)),
+        );
+        setDetail((prev) =>
+          prev && prev.session.id === res.session.id
+            ? { ...prev, session: res.session }
+            : prev,
+        );
+      } catch (err) {
+        // Revert optimistic update on failure
+        setStarOverrides((prev) => ({
+          ...prev,
+          [session.id]: { starred: currentStarred, tags: session.tags },
+        }));
+        setStatusMessage(
+          err instanceof Error ? err.message : 'Unable to update session star',
+        );
+      }
+    },
+    [token, starOverrides],
+  );
 
   const loadSocial = useCallback(async (activeToken: string) => {
     const [followingRes, followersRes] = await Promise.all([
@@ -678,16 +759,12 @@ function PortalApp() {
         );
       },
       onSessionDeleted: (deletedSessionId) => {
-        setSessions((prev) => {
-          const remaining = prev.filter((s) => s.id !== deletedSessionId);
-          setSelectedId((curr) =>
-            curr === deletedSessionId ? (remaining[0]?.id ?? null) : curr,
-          );
-          return remaining;
-        });
+        setSessions((prev) => prev.filter((s) => s.id !== deletedSessionId));
+        setSelectedId((curr) => (curr === deletedSessionId ? null : curr));
         setDetail((prev) =>
           prev?.session.id === deletedSessionId ? null : prev,
         );
+        setFeedRefreshKey((k) => k + 1);
       },
       onSessionStatus: (updated) => {
         setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
@@ -982,10 +1059,10 @@ function PortalApp() {
       setEventInvitesText('');
       setEventScheduledStart('');
       await loadSessions(token);
-      setSelectedId(res.session.id);
       if (res.session.status === 'scheduled') {
-        setSidebarTab('upcoming');
         setStatusMessage(`Scheduled upcoming event "${res.session.locationName}".`);
+      } else {
+        setSelectedId(res.session.id);
       }
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Failed to create event');
@@ -996,27 +1073,6 @@ function PortalApp() {
     () => following.map((f) => f.userId),
     [following],
   );
-
-  const scopedSessions = useMemo(
-    () =>
-      user
-        ? filterSessionsByScope(
-            sessions,
-            user.id,
-            followingUserIds,
-            sessionFilterScope,
-          )
-        : [],
-    [sessions, user, followingUserIds, sessionFilterScope],
-  );
-
-  const upcomingSessions = useMemo(
-    () => getUpcomingSessionsOrdered(scopedSessions),
-    [scopedSessions],
-  );
-
-  const displayedSidebarSessions =
-    sidebarTab === 'upcoming' ? upcomingSessions : scopedSessions;
 
   const openFollowedUserEvents = async (targetUserId: string) => {
     if (!token) return;
@@ -1083,7 +1139,6 @@ function PortalApp() {
     session: TrackingSession,
     startInDeleteConfirm = false,
   ) => {
-    setOpenMenuSessionId(null);
     setEditingSession(session);
     setEditEventName(session.locationName);
     setEditEventActivity(session.activityType);
@@ -1147,6 +1202,7 @@ function PortalApp() {
           : prev,
       );
       setEditingSession(null);
+      setFeedRefreshKey((k) => k + 1);
       setStatusMessage(`Updated event "${res.session.locationName}".`);
     } catch (err) {
       setEditEventError(
@@ -1166,14 +1222,10 @@ function PortalApp() {
       const deletedId = editingSession.id;
       const deletedName = editingSession.locationName;
       setEditingSession(null);
-      setSessions((prev) => {
-        const remaining = prev.filter((s) => s.id !== deletedId);
-        setSelectedId((curr) =>
-          curr === deletedId ? (remaining[0]?.id ?? null) : curr,
-        );
-        return remaining;
-      });
+      setSessions((prev) => prev.filter((s) => s.id !== deletedId));
+      setSelectedId((curr) => (curr === deletedId ? null : curr));
       setDetail((prev) => (prev?.session.id === deletedId ? null : prev));
+      setFeedRefreshKey((k) => k + 1);
       setStatusMessage(
         `Deleted "${deletedName}" and ${res.deletedPositionsCount} associated tracking points across all users.`,
       );
@@ -2353,302 +2405,98 @@ function PortalApp() {
             );
           }}
         />
+      ) : !selectedId ? (
+        <SessionsFeedView
+          token={token}
+          user={user}
+          scope={sessionFilterScope}
+          onChangeScope={setSessionFilterScope}
+          followingIdSet={followingIdSet}
+          refreshKey={feedRefreshKey}
+          starOverrides={starOverrides}
+          onSessionsLoaded={(loaded) => {
+            setSessions((prev) => {
+              const map = new Map(prev.map((s) => [s.id, s]));
+              for (const s of loaded) map.set(s.id, s);
+              return Array.from(map.values());
+            });
+          }}
+          onSelectSession={(id) => setSelectedId(id)}
+          onToggleStar={(s) => void handleToggleStarSession(s)}
+          onRefreshAll={() => {
+            void loadSessions(token);
+            void loadSocial(token);
+          }}
+          onStartScheduledSession={(id) => void handleStartScheduledSession(id)}
+          onOpenFollowedUserEvents={(uid) => void openFollowedUserEvents(uid)}
+          onOpenEditEventModal={openEditEventModal}
+          showEventForm={showEventForm}
+          setShowEventForm={setShowEventForm}
+          showJoinForm={showJoinForm}
+          setShowJoinForm={setShowJoinForm}
+          joinTokenInput={joinTokenInput}
+          setJoinTokenInput={setJoinTokenInput}
+          onJoinByTokenSubmit={handleJoinByTokenSubmit}
+          eventLocationName={eventLocationName}
+          setEventLocationName={setEventLocationName}
+          eventActivity={eventActivity}
+          setEventActivity={setEventActivity}
+          eventSampleHz={eventSampleHz}
+          setEventSampleHz={setEventSampleHz}
+          eventScheduledStart={eventScheduledStart}
+          setEventScheduledStart={setEventScheduledStart}
+          eventDurationMinutes={eventDurationMinutes}
+          setEventDurationMinutes={setEventDurationMinutes}
+          eventInvitesText={eventInvitesText}
+          setEventInvitesText={setEventInvitesText}
+          onCreateEvent={handleCreateEvent}
+        />
       ) : (
-      <div className="workspace">
-        <aside className="sidebar">
-          <div className="sidebar-header">
-            <h2>Sessions &amp; Events</h2>
-            <div className="sidebar-header-actions">
-              <button
-                type="button"
-                className="btn-secondary btn-compact"
-                title="Refresh sessions"
-                onClick={() => {
-                  void loadSessions(token);
-                  void loadSocial(token);
-                }}
-              >
-                ↻
-              </button>
-              <button
-                type="button"
-                className="btn-secondary btn-compact"
-                onClick={() => {
-                  setShowJoinForm((v) => !v);
-                  setShowEventForm(false);
-                }}
-              >
-                {showJoinForm ? 'Close' : 'Join'}
-              </button>
-              <button
-                type="button"
-                className="btn-primary btn-compact"
-                onClick={() => {
-                  setShowEventForm((v) => !v);
-                  setShowJoinForm(false);
-                }}
-              >
-                {showEventForm ? 'Close' : '+ Event'}
-              </button>
-            </div>
-          </div>
-
-          {showJoinForm && (
-            <form className="event-form" onSubmit={handleJoinByTokenSubmit}>
-              <input
-                type="text"
-                required
-                placeholder="Paste invite link or token..."
-                value={joinTokenInput}
-                onChange={(e) => setJoinTokenInput(e.target.value)}
-              />
-              <button type="submit" className="btn-primary">
-                Join Public Event
-              </button>
-            </form>
-          )}
-
-          {showEventForm && (
-            <form className="event-form" onSubmit={handleCreateEvent}>
-              <input
-                type="text"
-                required
-                placeholder="Event / Location name"
-                value={eventLocationName}
-                onChange={(e) => setEventLocationName(e.target.value)}
-              />
-              <select
-                value={eventActivity}
-                onChange={(e) => setEventActivity(e.target.value as ActivityType)}
-              >
-                {ACTIVITY_TYPES.map((a) => (
-                  <option key={a.id} value={a.id}>
-                    {a.label}
-                  </option>
-                ))}
-              </select>
-              <select
-                value={eventSampleHz}
-                onChange={(e) => setEventSampleHz(Number(e.target.value))}
-              >
-                <option value={1}>1 Hz (default)</option>
-                <option value={5}>5 Hz</option>
-                <option value={10}>10 Hz (high precision)</option>
-              </select>
-              <label className="field-label">
-                Scheduled Start Time (optional — leave blank to start now)
-                <input
-                  type="datetime-local"
-                  value={eventScheduledStart}
-                  onChange={(e) => setEventScheduledStart(e.target.value)}
-                />
-              </label>
-              {eventScheduledStart && (
-                <label className="field-label">
-                  Duration (minutes, auto-stop end time)
-                  <input
-                    type="number"
-                    min={5}
-                    max={480}
-                    value={eventDurationMinutes}
-                    onChange={(e) =>
-                      setEventDurationMinutes(Number(e.target.value) || 60)
-                    }
-                  />
-                </label>
-              )}
-              <textarea
-                rows={2}
-                placeholder="Invite emails (comma-separated)"
-                value={eventInvitesText}
-                onChange={(e) => setEventInvitesText(e.target.value)}
-              />
-              <button type="submit" className="btn-primary">
-                {eventScheduledStart
-                  ? 'Schedule Upcoming Event'
-                  : 'Create & Start Event'}
-              </button>
-            </form>
-          )}
-
-          <div className="scope-filter-bar">
-            <span className="muted">Show events:</span>
-            <div className="scope-pill-toggle">
-              <button
-                type="button"
-                className={sessionFilterScope === 'all' ? 'active' : ''}
-                onClick={() => setSessionFilterScope('all')}
-              >
-                All
-              </button>
-              <button
-                type="button"
-                className={sessionFilterScope === 'mine' ? 'active' : ''}
-                onClick={() => setSessionFilterScope('mine')}
-              >
-                Mine
-              </button>
-            </div>
-          </div>
-
-          <div className="sidebar-tabs">
-            <button
-              type="button"
-              className={sidebarTab === 'all' ? 'active' : ''}
-              onClick={() => setSidebarTab('all')}
-            >
-              All ({scopedSessions.length})
-            </button>
-            <button
-              type="button"
-              className={sidebarTab === 'upcoming' ? 'active' : ''}
-              onClick={() => setSidebarTab('upcoming')}
-            >
-              Upcoming ({upcomingSessions.length})
-            </button>
-          </div>
-
-          <div className="session-list">
-            {displayedSidebarSessions.length === 0 && (
-              <div className="muted">
-                {sidebarTab === 'upcoming'
-                  ? 'No upcoming scheduled events.'
-                  : 'No sessions yet.'}
-              </div>
-            )}
-            {displayedSidebarSessions.map((s) => (
-              <div
-                key={s.id}
-                className={`session-item ${selectedId === s.id ? 'selected' : ''}`}
-                role="button"
-                tabIndex={0}
-                onClick={() => setSelectedId(s.id)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') setSelectedId(s.id);
-                }}
-              >
-                <div className="session-row">
-                  <strong>{s.locationName}</strong>
-                  <div className="session-row-right">
-                    <span
-                      className={
-                        s.status === 'active'
-                          ? 'pill active'
-                          : s.status === 'completed'
-                            ? 'pill active'
-                            : s.status === 'finished' || s.status === 'scheduled'
-                              ? 'pill upcoming'
-                              : 'pill'
-                      }
-                    >
-                      {s.status === 'scheduled'
-                        ? 'upcoming'
-                        : s.status === 'completed'
-                          ? 'completed ✓'
-                          : s.status}
-                    </span>
-                    {(s.ownerUserId === user.id || isSuperuser(user)) &&
-                      (s.status === 'stopped' ||
-                        s.status === 'finished' ||
-                        s.status === 'completed' ||
-                        s.status === 'scheduled') && (
-                        <div className="event-menu-wrap">
-                          <button
-                            type="button"
-                            className="event-menu-trigger"
-                            title="Manage event"
-                            aria-label={`Event menu for ${s.locationName}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setOpenMenuSessionId((prev) =>
-                                prev === s.id ? null : s.id,
-                              );
-                            }}
-                          >
-                            ⋯
-                          </button>
-                          {openMenuSessionId === s.id && (
-                            <div
-                              className="event-menu-popover"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                onClick={() => openEditEventModal(s, false)}
-                              >
-                                Edit Event
-                              </button>
-                              <button
-                                type="button"
-                                className="danger-menu-item"
-                                onClick={() => openEditEventModal(s, true)}
-                              >
-                                Delete Event
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                  </div>
-                </div>
-                <div className="session-meta">
-                  {s.activityType} • Host:{' '}
-                  {s.ownerUserId !== user.id &&
-                  followingIdSet.has(s.ownerUserId) ? (
-                    <button
-                      type="button"
-                      className="inline-host-link"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void openFollowedUserEvents(s.ownerUserId);
-                      }}
-                    >
-                      {s.ownerDisplayName}
-                    </button>
-                  ) : (
-                    s.ownerDisplayName
-                  )}{' '}
-                  • {s.sampleRateHz}Hz
-                </div>
-                <div className="session-meta">
-                  {s.status === 'scheduled' && s.scheduledStartAt
-                    ? `${formatRelativeEventTime(s.scheduledStartAt)} • ${new Date(s.scheduledStartAt).toLocaleString()}`
-                    : new Date(s.startedAt).toLocaleString()}
-                  {s.visibility === 'public_event'
-                    ? ` • Event (${s.participantIds.length} joined)`
-                    : ''}
-                  {s.ownerUserId !== user.id &&
-                  !s.participantIds.includes(user.id)
-                    ? ' • Following'
-                    : ''}
-                </div>
-                {s.status === 'scheduled' &&
-                  (s.ownerUserId === user.id ||
-                    s.participantIds.includes(user.id)) && (
-                    <button
-                      type="button"
-                      className="btn-start-inline"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleStartScheduledSession(s.id);
-                      }}
-                    >
-                      {s.ownerUserId === user.id
-                        ? 'Start Event & Notify Team'
-                        : 'Start Tracking Manually'}
-                    </button>
-                  )}
-              </div>
-            ))}
-          </div>
-        </aside>
-
+      <div className="workspace workspace-session-open">
         <main className="main-panel">
           {detail ? (
             <>
               <div className="session-header">
-                <div>
-                  <h2>{detail.session.locationName}</h2>
+                <div className="session-header-left">
+                  <div className="session-title-row">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-compact"
+                      title="Close session and return to Events Feed"
+                      onClick={handleCloseSession}
+                    >
+                      ← Back to Feed
+                    </button>
+                    <h2>{detail.session.locationName}</h2>
+                    <button
+                      type="button"
+                      className={`star-btn ${detail.session.starred ? 'starred' : ''}`}
+                      title={
+                        detail.session.starred ? 'Remove star' : 'Star this session'
+                      }
+                      aria-label={
+                        detail.session.starred ? 'Unstar session' : 'Star session'
+                      }
+                      onClick={() => void handleToggleStarSession(detail.session)}
+                    >
+                      {detail.session.starred ? '★' : '☆'}
+                    </button>
+                    {detail.session.tags &&
+                      detail.session.tags.length > 0 && (
+                        <div className="session-tags-row">
+                          {detail.session.tags.map((tag) => (
+                            <span
+                              key={tag}
+                              className={`tag-chip ${
+                                tag === 'starred' ? 'tag-chip-starred' : ''
+                              }`}
+                            >
+                              {tag === 'starred' ? '★ starred' : `#${tag}`}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                  </div>
                   <div className="muted">
                     {detail.session.activityType} • Host:{' '}
                     <strong>{detail.session.ownerDisplayName}</strong> • Device:{' '}
@@ -2761,6 +2609,15 @@ function PortalApp() {
                       Copy Invite Link
                     </button>
                   )}
+
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    title="Close session and return to feed"
+                    onClick={handleCloseSession}
+                  >
+                    ✕ Close
+                  </button>
                 </div>
               </div>
 
@@ -3157,8 +3014,16 @@ function PortalApp() {
             </>
           ) : (
             <div className="empty-state">
-              Select a tracking session on the left, or start tracking from the
-              Android/iOS mobile app.
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
+                <span>Loading session map &amp; telemetry…</span>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleCloseSession}
+                >
+                  ← Back to Feed
+                </button>
+              </div>
             </div>
           )}
         </main>

@@ -10,8 +10,6 @@ import {
 import {
   canUserClaimTracker,
   DEFAULT_SPEED_WINDOW_SECONDS,
-  filterSessionsByScope,
-  formatSourceLabel,
   getUserInitials,
   isSessionEnded,
   MAX_LIVE_POSITION_USERS,
@@ -19,7 +17,6 @@ import {
   TRACK_COLORS,
   type MapLayerMode,
   type SessionDetailResponse,
-  type SessionFilterScope,
   type TrackingSession,
 } from '@tracking/shared';
 import { OsmTrackMap } from './OsmTrackMap';
@@ -30,10 +27,7 @@ interface SessionMapPanelProps {
   currentUserId: string;
   isCurrentUserSuperuser?: boolean;
   followingUserIds: string[];
-  filterScope: SessionFilterScope;
-  onChangeFilterScope: (scope: SessionFilterScope) => void;
-  sessions: TrackingSession[];
-  selectedSessionId: string | null;
+  selectedSessionId: string;
   sessionDetail: SessionDetailResponse | null;
   activeSessionId?: string | null;
   locallyStoppedSessionIds?: Set<string>;
@@ -45,7 +39,8 @@ interface SessionMapPanelProps {
   isLiveMode: boolean;
   onActivateLive: () => void;
   onScrubAwayFromLive: () => void;
-  onSelectSession: (sessionId: string) => void;
+  onCloseSession: () => void;
+  onToggleStar: (session: TrackingSession) => void;
   onToggleFollow: (targetUserId: string) => void;
   onClaimTracker?: (sessionId: string, trackerId: string) => Promise<void>;
   onOpenFollowedUserEvents: (userId: string) => void;
@@ -57,9 +52,6 @@ export function SessionMapPanel({
   currentUserId,
   isCurrentUserSuperuser = false,
   followingUserIds,
-  filterScope,
-  onChangeFilterScope,
-  sessions,
   selectedSessionId,
   sessionDetail,
   activeSessionId = null,
@@ -72,7 +64,8 @@ export function SessionMapPanel({
   isLiveMode,
   onActivateLive,
   onScrubAwayFromLive,
-  onSelectSession,
+  onCloseSession,
+  onToggleStar,
   onToggleFollow,
   onClaimTracker,
   onOpenFollowedUserEvents,
@@ -92,21 +85,9 @@ export function SessionMapPanel({
     null,
   );
 
-  const sortedSessions = useMemo(
-    () =>
-      filterSessionsByScope(
-        sessions,
-        currentUserId,
-        followingUserIds,
-        filterScope,
-      ).sort(
-        (a, b) => new Date(b.startedAt).getTime() - new Date(a.startedAt).getTime(),
-      ),
-    [sessions, currentUserId, followingUserIds, filterScope],
-  );
-
+  const openedSession = sessionDetail?.session ?? null;
   const allTracks = sessionDetail?.tracks ?? [];
-  const isActive = sessionDetail?.session.status === 'active';
+  const isActive = openedSession?.status === 'active';
 
   // Default layer: 'positions' (Players) when session is active; 'track' otherwise
   useEffect(() => {
@@ -229,8 +210,96 @@ export function SessionMapPanel({
     return () => clearInterval(timer);
   }, [playing]);
 
+  const canManageOpened = Boolean(
+    openedSession &&
+      (openedSession.ownerUserId === currentUserId || isCurrentUserSuperuser) &&
+      (isSessionEnded(openedSession.status) || openedSession.status === 'scheduled'),
+  );
+
   return (
     <View style={styles.container}>
+      <View style={styles.sessionTopBar}>
+        <TouchableOpacity
+          accessibilityLabel="Close session and return to feed"
+          style={styles.backBtn}
+          onPress={onCloseSession}
+        >
+          <Text style={styles.backBtnText}>← Feed</Text>
+        </TouchableOpacity>
+
+        <View style={styles.sessionTopMeta}>
+          <Text style={styles.sessionTopTitle} numberOfLines={1}>
+            {openedSession?.locationName ?? 'Loading session…'}
+          </Text>
+          {openedSession && (
+            <View style={styles.sessionTopSubRow}>
+              <Text style={styles.sessionTopSub} numberOfLines={1}>
+                {openedSession.activityType} • {openedSession.ownerDisplayName}
+              </Text>
+              {openedSession.tags &&
+                openedSession.tags.map((tag) => (
+                  <View
+                    key={tag}
+                    style={[
+                      styles.headerTagChip,
+                      tag === 'starred' && styles.headerTagChipStarred,
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.headerTagText,
+                        tag === 'starred' && styles.headerTagTextStarred,
+                      ]}
+                    >
+                      {tag === 'starred' ? '★ starred' : `#${tag}`}
+                    </Text>
+                  </View>
+                ))}
+            </View>
+          )}
+        </View>
+
+        <View style={styles.sessionTopActions}>
+          {openedSession && (
+            <TouchableOpacity
+              accessibilityLabel={
+                openedSession.starred ? 'Unstar session' : 'Star session'
+              }
+              style={[
+                styles.headerStarBtn,
+                openedSession.starred && styles.headerStarBtnActive,
+              ]}
+              onPress={() => onToggleStar(openedSession)}
+            >
+              <Text
+                style={[
+                  styles.headerStarText,
+                  openedSession.starred && styles.headerStarTextActive,
+                ]}
+              >
+                {openedSession.starred ? '★' : '☆'}
+              </Text>
+            </TouchableOpacity>
+          )}
+          {openedSession && canManageOpened && (
+            <TouchableOpacity
+              accessibilityLabel="Manage event"
+              style={styles.eventMenuBtn}
+              onPress={() => onOpenEventMenu(openedSession)}
+            >
+              <Text style={styles.eventMenuBtnText}>⋯</Text>
+            </TouchableOpacity>
+          )}
+          <TouchableOpacity
+            accessibilityLabel="Close session"
+            style={styles.closeIconBtn}
+            onPress={onCloseSession}
+          >
+            <Text style={styles.closeIconText}>✕</Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
       <View style={styles.mapWrapper}>
         <OsmTrackMap
           tracks={visibleMapTracks}
@@ -561,134 +630,8 @@ export function SessionMapPanel({
           );
         })()}
 
-        <View style={styles.rowBetween}>
-          <Text style={styles.sectionTitle}>
-            Sessions &amp; Events ({sortedSessions.length})
-          </Text>
-          <View style={styles.scopePillGroup}>
-            <TouchableOpacity
-              accessibilityLabel="Filter sessions all"
-              style={[
-                styles.scopePillBtn,
-                filterScope === 'all' && styles.scopePillBtnActive,
-              ]}
-              onPress={() => onChangeFilterScope('all')}
-            >
-              <Text
-                style={[
-                  styles.scopePillText,
-                  filterScope === 'all' && styles.scopePillTextActive,
-                ]}
-              >
-                All
-              </Text>
-            </TouchableOpacity>
-            <TouchableOpacity
-              accessibilityLabel="Filter sessions mine"
-              style={[
-                styles.scopePillBtn,
-                filterScope === 'mine' && styles.scopePillBtnActive,
-              ]}
-              onPress={() => onChangeFilterScope('mine')}
-            >
-              <Text
-                style={[
-                  styles.scopePillText,
-                  filterScope === 'mine' && styles.scopePillTextActive,
-                ]}
-              >
-                Mine
-              </Text>
-            </TouchableOpacity>
-          </View>
-        </View>
-
-        {sortedSessions.length === 0 ? (
-          <Text style={styles.emptyText}>
-            No sessions yet. Open the Track tab to start recording a session.
-          </Text>
-        ) : (
-          sortedSessions.map((s) => (
-            <TouchableOpacity
-              key={s.id}
-              style={[
-                styles.sessionCard,
-                selectedSessionId === s.id && styles.sessionCardSelected,
-              ]}
-              onPress={() => onSelectSession(s.id)}
-            >
-              <View style={styles.rowBetween}>
-                <Text style={styles.cardTitle}>{s.locationName}</Text>
-                <View style={styles.cardHeaderRight}>
-                  <Text
-                    style={[
-                      styles.statusBadge,
-                      {
-                        color:
-                          s.status === 'active'
-                            ? '#38bdf8'
-                            : s.status === 'completed'
-                              ? '#34d399'
-                              : s.status === 'finished'
-                                ? '#fb923c'
-                                : s.status === 'scheduled'
-                                  ? '#fbbf24'
-                                  : '#94a3b8',
-                      },
-                    ]}
-                  >
-                    {s.status === 'scheduled'
-                      ? 'UPCOMING'
-                      : s.status === 'completed'
-                        ? 'COMPLETED ✓'
-                        : s.status.toUpperCase()}
-                  </Text>
-                  {s.ownerUserId === currentUserId &&
-                    (isSessionEnded(s.status) || s.status === 'scheduled') && (
-                      <TouchableOpacity
-                        accessibilityLabel={`Event menu for ${s.locationName}`}
-                        style={styles.eventMenuBtn}
-                        onPress={() => onOpenEventMenu(s)}
-                      >
-                        <Text style={styles.eventMenuBtnText}>⋯</Text>
-                      </TouchableOpacity>
-                    )}
-                </View>
-              </View>
-              <View style={styles.metaRow}>
-                <Text style={styles.cardMeta}>{s.activityType} • Host: </Text>
-                {s.ownerUserId !== currentUserId &&
-                followingUserIds.includes(s.ownerUserId) ? (
-                  <TouchableOpacity
-                    accessibilityLabel={`View ${s.ownerDisplayName} events`}
-                    onPress={() => onOpenFollowedUserEvents(s.ownerUserId)}
-                  >
-                    <Text style={[styles.cardMeta, styles.hostLinkText]}>
-                      {s.ownerDisplayName}
-                    </Text>
-                  </TouchableOpacity>
-                ) : (
-                  <Text style={styles.cardMeta}>{s.ownerDisplayName}</Text>
-                )}
-                <Text style={styles.cardMeta}>
-                  {' '}
-                  • {formatSourceLabel(s.deviceMetadata.sourceType)}
-                </Text>
-              </View>
-              <Text style={styles.cardMeta}>
-                {s.status === 'scheduled' && s.scheduledStartAt
-                  ? `Scheduled: ${new Date(s.scheduledStartAt).toLocaleString()}`
-                  : new Date(s.startedAt).toLocaleString()}
-                {s.visibility === 'public_event'
-                  ? ` • Public Event (${s.participantIds.length} joined)`
-                  : ''}
-                {s.ownerUserId !== currentUserId &&
-                !s.participantIds.includes(currentUserId)
-                  ? ' • Following'
-                  : ''}
-              </Text>
-            </TouchableOpacity>
-          ))
+        {!sessionDetail && (
+          <Text style={styles.emptyText}>Loading session map and participants…</Text>
         )}
       </ScrollView>
     </View>
@@ -697,6 +640,77 @@ export function SessionMapPanel({
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#020617' },
+  sessionTopBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    backgroundColor: '#0f172a',
+    borderBottomWidth: 1,
+    borderBottomColor: '#1e293b',
+  },
+  backBtn: {
+    backgroundColor: '#1e293b',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  backBtnText: { color: '#f8fafc', fontSize: 12, fontWeight: '700' },
+  sessionTopMeta: { flex: 1, minWidth: 0 },
+  sessionTopTitle: { color: '#f8fafc', fontSize: 14, fontWeight: '800' },
+  sessionTopSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 5,
+    marginTop: 2,
+  },
+  sessionTopSub: { color: '#94a3b8', fontSize: 11 },
+  headerTagChip: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    backgroundColor: '#1e293b',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  headerTagChipStarred: {
+    backgroundColor: 'rgba(245, 158, 11, 0.2)',
+    borderColor: 'rgba(245, 158, 11, 0.55)',
+  },
+  headerTagText: { color: '#cbd5e1', fontSize: 9, fontWeight: '700' },
+  headerTagTextStarred: { color: '#fbbf24' },
+  sessionTopActions: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  headerStarBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 15,
+    backgroundColor: '#020617',
+    borderWidth: 1,
+    borderColor: '#334155',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  headerStarBtnActive: {
+    borderColor: '#f59e0b',
+    backgroundColor: 'rgba(245, 158, 11, 0.2)',
+  },
+  headerStarText: { color: '#94a3b8', fontSize: 15 },
+  headerStarTextActive: { color: '#fbbf24' },
+  closeIconBtn: {
+    width: 30,
+    height: 30,
+    borderRadius: 8,
+    backgroundColor: '#1e293b',
+    borderWidth: 1,
+    borderColor: '#334155',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  closeIconText: { color: '#e2e8f0', fontSize: 13, fontWeight: '800' },
   mapWrapper: { height: 270, position: 'relative' },
   layerBar: {
     position: 'absolute',

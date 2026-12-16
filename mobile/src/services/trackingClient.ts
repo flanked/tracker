@@ -20,10 +20,13 @@ import {
   RegisterRequest,
   RevokeDeviceTokenResponse,
   SessionDetailResponse,
+  SessionFeedQuery,
+  SessionFeedResponse,
   SessionStatus,
   SessionVisibility,
   SocialUserSummary,
   TelemetryIngestPayload,
+  ToggleSessionStarResponse,
   TrackedDeviceSnapshot,
   TrackingSession,
   UpdateProfileRequest,
@@ -213,10 +216,41 @@ export class TrackingClient {
   }
 
   async listSessions(): Promise<TrackingSession[]> {
-    const res = await this.jsonFetch<{ sessions: TrackingSession[] }>(
-      '/api/v1/sessions',
-    );
+    const res = await this.jsonFetch<SessionFeedResponse>('/api/v1/sessions');
     return res.sessions;
+  }
+
+  async querySessions(query: SessionFeedQuery = {}): Promise<SessionFeedResponse> {
+    const params: string[] = [];
+    const addParam = (key: string, val: string) => {
+      params.push(`${encodeURIComponent(key)}=${encodeURIComponent(val)}`);
+    };
+    if (query.scope) addParam('scope', query.scope);
+    if (query.search && query.search.trim()) addParam('search', query.search.trim());
+    if (query.starredOnly) addParam('starredOnly', 'true');
+    if (query.date) addParam('date', query.date);
+    if (typeof query.tzOffsetMinutes === 'number') {
+      addParam('tzOffsetMinutes', String(query.tzOffsetMinutes));
+    }
+    if (query.dateFrom) addParam('dateFrom', query.dateFrom);
+    if (query.dateTo) addParam('dateTo', query.dateTo);
+    if (typeof query.limit === 'number') addParam('limit', String(query.limit));
+    if (typeof query.offset === 'number') addParam('offset', String(query.offset));
+    const qs = params.length > 0 ? `?${params.join('&')}` : '';
+    return this.jsonFetch<SessionFeedResponse>(`/api/v1/sessions${qs}`);
+  }
+
+  async toggleSessionStar(
+    sessionId: string,
+    starred?: boolean,
+  ): Promise<ToggleSessionStarResponse> {
+    return this.jsonFetch<ToggleSessionStarResponse>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/star`,
+      {
+        method: 'POST',
+        body: JSON.stringify(starred === undefined ? {} : { starred }),
+      },
+    );
   }
 
   async getSessionDetail(sessionId: string): Promise<SessionDetailResponse> {

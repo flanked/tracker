@@ -65,6 +65,8 @@ export interface SessionDocument {
   verifiedChecksums?: Record<string, SessionChecksumRecord>;
   trackerClaims?: Record<string, SessionTrackerClaim>;
   deviceProfileIds?: string[];
+  tags?: string[];
+  starredByUserIds?: string[];
 }
 
 export interface DeviceProfileDocument {
@@ -250,6 +252,8 @@ export class MongoTrackingDatabase {
       this.collections.sessions.createIndex({ inviteToken: 1 }, { unique: true, sparse: true }),
       this.collections.sessions.createIndex({ status: 1, visibility: 1 }),
       this.collections.sessions.createIndex({ deviceProfileIds: 1, status: 1, updatedAt: -1 }),
+      this.collections.sessions.createIndex({ starredByUserIds: 1, startedAt: -1 }),
+      this.collections.sessions.createIndex({ tags: 1 }),
 
       this.collections.sessionShareLinks.createIndex({ token: 1 }, { unique: true }),
       this.collections.sessionShareLinks.createIndex({ sessionId: 1, createdAt: -1 }),

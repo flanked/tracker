@@ -12,7 +12,9 @@ import {
   isSuperuser,
   MAX_LIVE_POSITION_USERS,
   parseAnonymousTrackerId,
+  parseSearchDateRange,
   selectPrioritizedLiveParticipants,
+  SESSION_TAG_STARRED,
   toAnonymousTrackerUserId,
   type ActiveDeviceMetadata,
   type ActivityType,
@@ -32,6 +34,8 @@ import {
   type PublicShareSessionSummary,
   type ReconcileTelemetryResponse,
   type SessionDetailResponse,
+  type SessionFeedQuery,
+  type SessionFeedResponse,
   type SessionFilterScope,
   type SessionParticipantSummary,
   type SessionParticipantTrack,
@@ -39,6 +43,7 @@ import {
   type SessionTrackerClaim,
   type SessionVisibility,
   type TelemetryIngestPayload,
+  type ToggleSessionStarResponse,
   type TrackedDeviceSnapshot,
   type TrackingSession,
   type UpdateSessionRequest,
@@ -137,8 +142,21 @@ function toPositionSample(doc: PositionDocument, id: string): PositionHistorySam
   };
 }
 
-function toSession(doc: SessionDocument, publicWebUrl: string): TrackingSession {
+function toSession(
+  doc: SessionDocument,
+  publicWebUrl: string,
+  viewerUserId?: string,
+): TrackingSession {
   const id = doc._id?.toHexString() ?? '';
+  const starred = Boolean(
+    viewerUserId && doc.starredByUserIds?.includes(viewerUserId),
+  );
+  const tagSet = new Set<string>(
+    (doc.tags ?? []).map((t) => t.trim()).filter(Boolean),
+  );
+  if (starred) {
+    tagSet.add(SESSION_TAG_STARRED);
+  }
   return {
     id,
     ownerUserId: doc.ownerUserId,
@@ -163,6 +181,8 @@ function toSession(doc: SessionDocument, publicWebUrl: string): TrackingSession 
     verifiedChecksums: doc.verifiedChecksums,
     trackerClaims: doc.trackerClaims,
     deviceProfileIds: doc.deviceProfileIds ?? [],
+    tags: Array.from(tagSet),
+    starred,
   };
 }
 
@@ -986,31 +1006,187 @@ export class TrackingService {
   }
 
   /**
-   * Lists past and upcoming sessions strictly scoped to the active user or followed users
-   * (or only the active user's own events when scope === 'mine').
+   * Lists past, active, and upcoming sessions scoped to the active user or followed users
+   * with optional pagination (infinite scroll), name/date search, calendar date range,
+   * and per-user starred filter.
    */
-  async listSessionsForUser(
+  async querySessionsFeedForUser(
     user: UserProfile,
     followingUserIds: string[] = [],
-    scope: SessionFilterScope = 'all',
-  ): Promise<TrackingSession[]> {
+    options: SessionFeedQuery = {},
+  ): Promise<SessionFeedResponse> {
+    const scope: SessionFilterScope = options.scope === 'mine' ? 'mine' : 'all';
     const allowedIds =
       scope === 'mine'
         ? [user.id]
         : Array.from(new Set([user.id, ...followingUserIds]));
 
-    const docs = await this.mongo.collections.sessions
-      .find({
+    const andFilters: Record<string, unknown>[] = [
+      {
         $or: [
           { ownerUserId: { $in: allowedIds } },
           { participantIds: { $in: allowedIds } },
         ],
-      })
-      .sort({ startedAt: -1 })
-      .limit(150)
-      .toArray();
+      },
+    ];
 
-    return docs.map((doc) => toSession(doc, this.publicWebUrl));
+    if (options.starredOnly) {
+      andFilters.push({ starredByUserIds: user.id });
+    }
+
+    const tzOffset =
+      typeof options.tzOffsetMinutes === 'number' &&
+      Number.isFinite(options.tzOffsetMinutes)
+        ? options.tzOffsetMinutes
+        : 0;
+
+    if (options.date && options.date.trim()) {
+      const range = parseSearchDateRange(options.date.trim(), tzOffset);
+      if (range) {
+        andFilters.push({
+          $or: [
+            { startedAt: { $gte: range.start, $lte: range.end } },
+            { scheduledStartAt: { $gte: range.start, $lte: range.end } },
+          ],
+        });
+      }
+    }
+
+    if (options.dateFrom || options.dateTo) {
+      const startBound = options.dateFrom ? new Date(options.dateFrom) : null;
+      const endBound = options.dateTo ? new Date(options.dateTo) : null;
+      const rangeExpr: Record<string, Date> = {};
+      if (startBound && !Number.isNaN(startBound.getTime())) {
+        rangeExpr.$gte = startBound;
+      }
+      if (endBound && !Number.isNaN(endBound.getTime())) {
+        rangeExpr.$lte = endBound;
+      }
+      if (Object.keys(rangeExpr).length > 0) {
+        andFilters.push({
+          $or: [
+            { startedAt: rangeExpr },
+            { scheduledStartAt: rangeExpr },
+          ],
+        });
+      }
+    }
+
+    const rawSearch = options.search?.trim() ?? '';
+    if (rawSearch) {
+      const escaped = rawSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = { $regex: escaped, $options: 'i' };
+      const searchOr: Record<string, unknown>[] = [
+        { locationName: regex },
+        { activityType: regex },
+        { ownerDisplayName: regex },
+      ];
+      const parsedRange = parseSearchDateRange(rawSearch, tzOffset);
+      if (parsedRange) {
+        searchOr.push(
+          { startedAt: { $gte: parsedRange.start, $lte: parsedRange.end } },
+          { scheduledStartAt: { $gte: parsedRange.start, $lte: parsedRange.end } },
+        );
+      }
+      andFilters.push({ $or: searchOr });
+    }
+
+    const filter = andFilters.length === 1 ? andFilters[0] : { $and: andFilters };
+    const limit = Math.max(1, Math.min(200, Math.round(options.limit ?? 150)));
+    const offset = Math.max(0, Math.round(options.offset ?? 0));
+
+    const [total, docs] = await Promise.all([
+      this.mongo.collections.sessions.countDocuments(filter),
+      this.mongo.collections.sessions
+        .find(filter)
+        .sort({ startedAt: -1, _id: -1 })
+        .skip(offset)
+        .limit(limit)
+        .toArray(),
+    ]);
+
+    const sessions = docs.map((doc) => toSession(doc, this.publicWebUrl, user.id));
+    const nextOffset = offset + sessions.length;
+    return {
+      sessions,
+      total,
+      hasMore: nextOffset < total,
+      nextOffset,
+    };
+  }
+
+  async listSessionsForUser(
+    user: UserProfile,
+    followingUserIds: string[] = [],
+    scope: SessionFilterScope = 'all',
+  ): Promise<TrackingSession[]> {
+    const res = await this.querySessionsFeedForUser(user, followingUserIds, {
+      scope,
+      limit: 150,
+      offset: 0,
+    });
+    return res.sessions;
+  }
+
+  /**
+   * Stars or unstars a session for the authenticated user.
+   * Users cannot directly type custom tags; starring is the user-controlled tag action.
+   */
+  async toggleSessionStar(
+    sessionId: string,
+    user: UserProfile,
+    followingUserIds: string[] = [],
+    desiredStarred?: boolean,
+  ): Promise<ToggleSessionStarResponse> {
+    if (!ObjectId.isValid(sessionId)) {
+      throw new Error('Invalid session ID.');
+    }
+    const _id = new ObjectId(sessionId);
+    const existing = await this.mongo.collections.sessions.findOne({ _id });
+    if (!existing) {
+      throw new Error('Session not found.');
+    }
+
+    const followingSet = new Set(followingUserIds);
+    const followsAnyMember =
+      followingSet.has(existing.ownerUserId) ||
+      existing.participantIds.some((pid) => followingSet.has(pid));
+
+    const canAccess =
+      isSuperuser(user) ||
+      existing.ownerUserId === user.id ||
+      existing.participantIds.includes(user.id) ||
+      existing.invitedEmails.includes(user.email.toLowerCase()) ||
+      followsAnyMember;
+
+    if (!canAccess) {
+      throw new Error('Forbidden: you do not have access to this session.');
+    }
+
+    const currentlyStarred = Boolean(existing.starredByUserIds?.includes(user.id));
+    const nextStarred =
+      typeof desiredStarred === 'boolean' ? desiredStarred : !currentlyStarred;
+
+    if (nextStarred) {
+      await this.mongo.collections.sessions.updateOne(
+        { _id },
+        { $addToSet: { starredByUserIds: user.id } },
+      );
+    } else {
+      await this.mongo.collections.sessions.updateOne(
+        { _id },
+        { $pull: { starredByUserIds: user.id } },
+      );
+    }
+
+    const updated = await this.mongo.collections.sessions.findOne({ _id });
+    if (!updated) {
+      throw new Error('Session not found after star update.');
+    }
+    return {
+      session: toSession(updated, this.publicWebUrl, user.id),
+      starred: nextStarred,
+    };
   }
 
   /**
@@ -1045,7 +1221,7 @@ export class TrackingService {
       .limit(150)
       .toArray();
 
-    const mapped = docs.map((d) => toSession(d, this.publicWebUrl));
+    const mapped = docs.map((d) => toSession(d, this.publicWebUrl, viewer.id));
     const firstName =
       userDoc.firstName?.trim() ||
       userDoc.displayName.split(/\s+/)[0] ||
@@ -1099,7 +1275,7 @@ export class TrackingService {
       throw new Error('Forbidden: you do not have access to this session.');
     }
 
-    return this.buildSessionDetailFromDoc(doc, true);
+    return this.buildSessionDetailFromDoc(doc, true, user.id);
   }
 
   /**
@@ -1146,6 +1322,7 @@ export class TrackingService {
   private async buildSessionDetailFromDoc(
     doc: SessionDocument,
     includePrivateEmails: boolean,
+    viewerUserId?: string,
   ): Promise<SessionDetailResponse> {
     const sessionId = doc._id?.toHexString() ?? '';
     await this.batcher.flush();
@@ -1339,7 +1516,7 @@ export class TrackingService {
     }
 
     return {
-      session: toSession(doc, this.publicWebUrl),
+      session: toSession(doc, this.publicWebUrl, viewerUserId),
       participants,
       tracks: Array.from(trackMap.values()),
     };
