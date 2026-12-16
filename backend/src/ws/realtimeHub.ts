@@ -2,6 +2,7 @@ import type { WebSocket } from '@fastify/websocket';
 import type {
   GeofenceAlertEvent,
   PositionHistorySample,
+  SessionScoreboard,
   TrackedDeviceSnapshot,
   TrackingSession,
   WsServerMessage,
@@ -131,6 +132,32 @@ export class RealtimeHub {
       if (sub.socket.readyState !== sub.socket.OPEN) continue;
       const isParticipant = Boolean(sub.userId && participantSet.has(sub.userId));
       if (isParticipant || !sub.sessionIds || sub.sessionIds.has(session.id)) {
+        sub.socket.send(serialized);
+      }
+    }
+  }
+
+  /**
+   * Broadcasts collaborative scoreboard updates to every WebSocket client viewing
+   * or collaborating on this session (Scoreboard links, Fan views, Kiosk displays,
+   * Web Portal, and Mobile).
+   */
+  broadcastSessionScoreboard(
+    sessionId: string,
+    scoreboard: SessionScoreboard,
+  ): void {
+    const message: WsServerMessage = {
+      type: 'session:scoreboard',
+      sessionId,
+      scoreboard,
+    };
+    const serialized = JSON.stringify(message);
+    for (const sub of this.clients.values()) {
+      if (sub.socket.readyState !== sub.socket.OPEN) continue;
+      const isLiveTarget = sub.liveSessionId === sessionId;
+      const isSubscribed = Boolean(sub.sessionIds?.has(sessionId));
+      const isUnfiltered = sub.liveSessionId === undefined && !sub.sessionIds;
+      if (isLiveTarget || isSubscribed || isUnfiltered) {
         sub.socket.send(serialized);
       }
     }

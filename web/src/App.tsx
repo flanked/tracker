@@ -48,26 +48,43 @@ import { SpeedTelemetryCard } from './components/SpeedTelemetryCard';
 import { SuperuserCatalogTab } from './components/SuperuserCatalogTab';
 import { ShareLinkModal } from './components/ShareLinkModal';
 import { PublicShareKioskPage } from './components/PublicShareKioskPage';
+import { PrivateScoreboardPage } from './components/PrivateScoreboardPage';
+import { ScorebugWidget } from './components/ScorebugWidget';
 import { SessionsFeedView } from './components/SessionsFeedView';
 import { WebMqttSessionStateClient } from './mqttClient';
 
 const TOKEN_STORAGE_KEY = 'tracking_web_token';
 const USER_WIDGET_MINIMIZED_KEY = 'tracking_web_user_widget_minimized';
 
-function getShareRouteFromUrl(): { shareToken: string; isKiosk: boolean } | null {
+function getShareRouteFromUrl(): {
+  shareToken: string;
+  mode: 'fan' | 'kiosk' | 'scoreboard';
+} | null {
   const params = new URLSearchParams(window.location.search);
   const kioskQuery =
     params.get('kiosk') === '1' || params.get('kiosk') === 'true';
-  const match = window.location.pathname.match(/^\/share\/([^/]+)(\/kiosk)?\/?$/);
+  const scoreboardQuery =
+    params.get('scoreboard') === '1' || params.get('scoreboard') === 'true';
+  const match = window.location.pathname.match(
+    /^\/share\/([^/]+)(\/kiosk|\/scoreboard)?\/?$/,
+  );
   if (match) {
+    const suffix = match[2];
+    const mode =
+      suffix === '/scoreboard' || scoreboardQuery
+        ? 'scoreboard'
+        : suffix === '/kiosk' || kioskQuery
+          ? 'kiosk'
+          : 'fan';
     return {
       shareToken: decodeURIComponent(match[1]),
-      isKiosk: Boolean(match[2]) || kioskQuery,
+      mode,
     };
   }
   const tokenParam = params.get('share');
   if (tokenParam) {
-    return { shareToken: tokenParam, isKiosk: kioskQuery };
+    const mode = scoreboardQuery ? 'scoreboard' : kioskQuery ? 'kiosk' : 'fan';
+    return { shareToken: tokenParam, mode };
   }
   return null;
 }
@@ -98,10 +115,13 @@ function getMaxAdultDateIso(): string {
 export function App() {
   const shareRoute = getShareRouteFromUrl();
   if (shareRoute) {
+    if (shareRoute.mode === 'scoreboard') {
+      return <PrivateScoreboardPage shareToken={shareRoute.shareToken} />;
+    }
     return (
       <PublicShareKioskPage
         shareToken={shareRoute.shareToken}
-        isKiosk={shareRoute.isKiosk}
+        isKiosk={shareRoute.mode === 'kiosk'}
       />
     );
   }
@@ -781,6 +801,25 @@ function PortalApp() {
           prev?.session.id === deletedSessionId ? null : prev,
         );
         setFeedRefreshKey((k) => k + 1);
+      },
+      onScoreboard: (scoreboard) => {
+        setDetail((prev) =>
+          prev && prev.session.id === selectedId
+            ? {
+                ...prev,
+                session: {
+                  ...prev.session,
+                  scoreboard,
+                  updatedAt: scoreboard.updatedAt ?? prev.session.updatedAt,
+                },
+              }
+            : prev,
+        );
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === selectedId ? { ...s, scoreboard } : s,
+          ),
+        );
       },
       onSessionStatus: (updated) => {
         setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
@@ -2497,6 +2536,17 @@ function PortalApp() {
                     >
                       {detail.session.starred ? '★' : '☆'}
                     </button>
+                    <ScorebugWidget
+                      scoreboard={detail.session.scoreboard}
+                      participantNames={Object.fromEntries(
+                        detail.tracks.map((t) => [
+                          t.userId,
+                          t.isAnonymousTracker
+                            ? `Tracker ${t.trackerId ?? t.displayName}`
+                            : t.displayName,
+                        ]),
+                      )}
+                    />
                     {detail.session.tags &&
                       detail.session.tags.length > 0 && (
                         <div className="session-tags-row">

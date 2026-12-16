@@ -11,9 +11,11 @@ import {
   type PublicSessionShareResponse,
   type PublicShareParticipantSummary,
   type SessionParticipantTrack,
+  type SessionScoreboard,
 } from '@tracking/shared';
 import { connectPublicShareSocket, webApi } from '../api';
 import { SessionMap, type MapLocateRequest } from './SessionMap';
+import { ScorebugWidget } from './ScorebugWidget';
 
 interface PublicShareKioskPageProps {
   shareToken: string;
@@ -272,7 +274,23 @@ export function PublicShareKioskPage({
                   participantIds: updatedSession.participantIds,
                   startedAt: updatedSession.startedAt,
                   endedAt: updatedSession.endedAt,
+                  scoreboard: updatedSession.scoreboard ?? prev.session.scoreboard,
                   updatedAt: updatedSession.updatedAt,
+                },
+              }
+            : prev,
+        );
+      },
+      onScoreboard: (scoreboard: SessionScoreboard) => {
+        setLastSyncedAt(new Date().toISOString());
+        setData((prev) =>
+          prev
+            ? {
+                ...prev,
+                session: {
+                  ...prev.session,
+                  scoreboard,
+                  updatedAt: scoreboard.updatedAt ?? prev.session.updatedAt,
                 },
               }
             : prev,
@@ -359,6 +377,16 @@ export function PublicShareKioskPage({
       return a.displayName.localeCompare(b.displayName);
     });
   }, [leaderboard.participants]);
+
+  const participantNames = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const t of tracks) {
+      out[t.userId] = t.isAnonymousTracker
+        ? `Tracker ${t.trackerId ?? t.displayName}`
+        : t.displayName;
+    }
+    return out;
+  }, [tracks]);
 
   // Default single participant selection for Track & Heatmap layers
   useEffect(() => {
@@ -844,6 +872,10 @@ export function PublicShareKioskPage({
                   : '⏳ UPCOMING EVENT'}
             </span>
             {isKiosk && <span className="kiosk-mode-tag">📺 KIOSK</span>}
+            <ScorebugWidget
+              scoreboard={data.session.scoreboard}
+              participantNames={participantNames}
+            />
           </div>
           <div className="kiosk-meta-row">
             <span className="kiosk-meta-chip">{data.session.activityType}</span>

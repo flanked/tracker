@@ -21,10 +21,13 @@ import {
   PushDeviceConfigResponse,
   RegisterRequest,
   RevokeDeviceTokenResponse,
+  ScoreboardMutationRequest,
   SessionDetailResponse,
   SessionFeedQuery,
   SessionFeedResponse,
+  SessionScoreboard,
   SessionShareLink,
+  ShareLinkAccessMode,
   SocialUserSummary,
   ToggleSessionStarResponse,
   TrackingSession,
@@ -62,6 +65,10 @@ export function buildLocalShareUrl(shareToken: string): string {
 
 export function buildLocalKioskShareUrl(shareToken: string): string {
   return `${window.location.origin}/share/${encodeURIComponent(shareToken)}/kiosk`;
+}
+
+export function buildLocalScoreboardShareUrl(shareToken: string): string {
+  return `${window.location.origin}/share/${encodeURIComponent(shareToken)}/scoreboard`;
 }
 
 export function buildDeviceWsUrl(): string {
@@ -624,14 +631,16 @@ export const webApi = {
     token: string,
     sessionId: string,
     expiresInMinutes?: number,
+    accessMode: ShareLinkAccessMode = 'spectator',
   ): Promise<{ shareLink: SessionShareLink }> {
     return requestJson<{ shareLink: SessionShareLink }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links`,
       {
         method: 'POST',
-        body: JSON.stringify(
-          expiresInMinutes !== undefined ? { expiresInMinutes } : {},
-        ),
+        body: JSON.stringify({
+          ...(expiresInMinutes !== undefined ? { expiresInMinutes } : {}),
+          accessMode,
+        }),
       },
       token,
     );
@@ -694,6 +703,19 @@ export const webApi = {
     }
     return { ok: true, data: body as PublicSessionShareResponse };
   },
+
+  mutateSharedScoreboard(
+    shareToken: string,
+    mutation: ScoreboardMutationRequest,
+  ): Promise<{ scoreboard: SessionScoreboard }> {
+    return requestJson<{ scoreboard: SessionScoreboard }>(
+      `/api/v1/public/share/${encodeURIComponent(shareToken)}/scoreboard`,
+      {
+        method: 'POST',
+        body: JSON.stringify(mutation),
+      },
+    );
+  },
 };
 
 export interface SessionSocketController {
@@ -723,6 +745,7 @@ export function connectSessionSocket(
       reason: 'manual' | 'scheduled_end';
     }) => void;
     onSessionDeleted?: (sessionId: string) => void;
+    onScoreboard?: (scoreboard: SessionScoreboard) => void;
     onStatusChange: (connected: boolean) => void;
   },
 ): SessionSocketController {
@@ -844,6 +867,11 @@ export function connectSessionSocket(
           });
         } else if (msg.type === 'session:deleted') {
           handlers.onSessionDeleted?.(msg.sessionId);
+        } else if (
+          msg.type === 'session:scoreboard' &&
+          msg.sessionId === sessionId
+        ) {
+          handlers.onScoreboard?.(msg.scoreboard);
         }
       } catch {
         // Ignore malformed messages
@@ -918,6 +946,7 @@ export function connectPublicShareSocket(
   handlers: {
     onPosition: (sample: PositionHistorySample) => void;
     onSessionStatus: (session: TrackingSession) => void;
+    onScoreboard?: (scoreboard: SessionScoreboard) => void;
     onStatusChange: (connected: boolean) => void;
     onExpired?: () => void;
   },
@@ -1012,6 +1041,11 @@ export function connectPublicShareSocket(
           handlers.onPosition(msg.data);
         } else if (msg.type === 'session:status' && msg.data.id === sessionId) {
           handlers.onSessionStatus(msg.data);
+        } else if (
+          msg.type === 'session:scoreboard' &&
+          msg.sessionId === sessionId
+        ) {
+          handlers.onScoreboard?.(msg.scoreboard);
         }
       } catch {
         // Ignore malformed messages

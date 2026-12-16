@@ -3192,3 +3192,588 @@ button {
     opacity: 0;
   }
 }
+
+/* ============================================================================
+   Compact Broadcast Scorebug & Collaborative Scoreboard Share View
+   ============================================================================ */
+
+/* Share Link Type Picker in ShareLinkModal */
+.share-mode-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.share-mode-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #020617;
+  border: 1px solid #334155;
+  color: #e2e8f0;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.share-mode-btn:hover {
+  border-color: #38bdf8;
+}
+
+.share-mode-btn.active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+}
+
+/* Compact Inline Broadcast Scorebug (sits inside top header row without adding another vertical row) */
+.scorebug-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(15, 23, 42, 0.96) 0%, rgba(30, 41, 59, 0.96) 100%);
+  border: 1px solid rgba(251, 191, 36, 0.6);
+  box-shadow: 0 2px 10px rgba(2, 6, 23, 0.45);
+  color: #f8fafc;
+  font-size: 12px;
+  line-height: 1;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.scorebug-team-side {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.scorebug-team-name {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: #cbd5e1;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.scorebug-score {
+  font-size: 15px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #fbbf24;
+}
+
+.scorebug-dash {
+  color: #64748b;
+  font-weight: 800;
+}
+
+.scorebug-sep {
+  width: 1px;
+  height: 14px;
+  background: #475569;
+}
+
+.scorebug-period {
+  font-size: 10px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #7dd3fc;
+}
+
+.scorebug-racers {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.scorebug-racer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+}
+
+/* Collaborative Scoreboard Page Layout (replaces the map) */
+.scoreboard-collab-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.scoreboard-error-wrap {
+  padding: 10px 16px 0;
+  max-width: 1520px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.scoreboard-workspace-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
+  gap: 16px;
+  padding: 16px;
+  max-width: 1520px;
+  width: 100%;
+  margin: 0 auto;
+  align-items: start;
+}
+
+.scoreboard-main-card,
+.scoreboard-log-card {
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 14px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.scoreboard-section-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.scoreboard-section-header h2,
+.scoreboard-section-header h3 {
+  margin: 0 0 2px;
+}
+
+.scoreboard-period-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.scoreboard-team-editor {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.6);
+  border: 1px solid #334155;
+}
+
+.scoreboard-team-editor input {
+  flex: 1;
+  min-width: 140px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid #334155;
+  background: #020617;
+  color: #f8fafc;
+}
+
+.scoreboard-teams-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+.scoreboard-team-box {
+  background: radial-gradient(circle at top, #172554 0%, #020617 85%);
+  border: 1px solid #1e293b;
+  border-top: 4px solid #38bdf8;
+  border-radius: 14px;
+  padding: 18px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.scoreboard-team-box.team-away {
+  background: radial-gradient(circle at top, #3b1d2e 0%, #020617 85%);
+  border-top-color: #f43f5e;
+}
+
+.scoreboard-side-tag {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: #94a3b8;
+}
+
+.scoreboard-team-box h3 {
+  margin: 0;
+  font-size: 19px;
+}
+
+.scoreboard-big-score {
+  font-size: clamp(44px, 7vw, 68px);
+  font-weight: 900;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: #f8fafc;
+  margin: 4px 0 8px;
+}
+
+.scoreboard-add-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.scoreboard-add-btn {
+  min-width: 82px;
+  font-weight: 800;
+}
+
+.scoreboard-add-btn.away-btn {
+  background: #e11d48;
+  border-color: #fb7185;
+}
+
+.scoreboard-add-btn.away-btn:hover:not(:disabled) {
+  background: #be123c;
+}
+
+.scoreboard-center-divider {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 0 4px;
+}
+
+.scoreboard-period-pill {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: #bae6fd;
+  font-size: 11px;
+  font-weight: 800;
+  text-transform: uppercase;
+}
+
+.scoreboard-vs {
+  font-size: 13px;
+  font-weight: 800;
+  color: #64748b;
+}
+
+/* Participant Attribution Box (1st = Scorer, 2nd+ = Assists) */
+.attribution-panel {
+  background: rgba(2, 6, 23, 0.65);
+  border: 1px dashed #334155;
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.attribution-panel.active {
+  border-style: solid;
+  border-color: #38bdf8;
+  background: rgba(14, 165, 233, 0.08);
+}
+
+.attribution-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.attribution-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.attribution-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.attribution-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 11px;
+  border-radius: 999px;
+  background: #0f172a;
+  border: 1px solid #334155;
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.attribution-chip:hover {
+  border-color: #38bdf8;
+}
+
+.attribution-chip.is-scorer {
+  border-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.2);
+  color: #fef3c7;
+}
+
+.attribution-chip.is-assist {
+  border-color: #34d399;
+  background: rgba(16, 185, 129, 0.18);
+  color: #d1fae5;
+}
+
+.chip-role-badge {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+
+.chip-role-badge.scorer {
+  background: #f59e0b;
+  color: #020617;
+}
+
+.chip-role-badge.assist {
+  background: #10b981;
+  color: #020617;
+}
+
+/* Player Score Tallies */
+.scoreboard-player-tallies {
+  border-top: 1px solid #1e293b;
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.scoreboard-player-tallies h4 {
+  margin: 0;
+  font-size: 13px;
+  color: #cbd5e1;
+}
+
+.tally-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.tally-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #020617;
+  border: 1px solid #1e293b;
+  font-size: 12px;
+}
+
+.tally-stat {
+  color: #fbbf24;
+  font-weight: 800;
+}
+
+.tally-assist {
+  color: #34d399;
+  font-weight: 700;
+}
+
+/* Adjacent Points / Position Change Log */
+.scoreboard-log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 620px;
+  overflow-y: auto;
+}
+
+.scoreboard-log-item {
+  background: rgba(2, 6, 23, 0.65);
+  border: 1px solid #1e293b;
+  border-left: 3px solid #38bdf8;
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+
+.scoreboard-log-item.side-away {
+  border-left-color: #f43f5e;
+}
+
+.scoreboard-log-item:hover {
+  border-color: #38bdf8;
+}
+
+.scoreboard-log-item.selected {
+  border-color: #fbbf24;
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.scoreboard-log-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.scoreboard-log-time {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: #94a3b8;
+  flex-shrink: 0;
+}
+
+.scoreboard-log-team {
+  font-size: 13px;
+  font-weight: 800;
+  color: #7dd3fc;
+  flex: 1;
+}
+
+.scoreboard-log-team.side-away {
+  color: #fda4af;
+}
+
+.scoreboard-log-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.scoreboard-log-attribution {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.log-scorer-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.5);
+  color: #fde68a;
+  font-weight: 700;
+}
+
+.log-assist-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(16, 185, 129, 0.16);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  color: #a7f3d0;
+  font-weight: 600;
+}
+
+/* Racing Sport Order Board */
+.race-actions-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.race-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.race-order-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.65);
+  border: 1px solid #1e293b;
+}
+
+.race-order-row.rank-pos-1 {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.08);
+}
+
+.race-pos-badge {
+  width: 34px;
+  text-align: center;
+  font-size: 16px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.race-racer-meta {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.race-move-controls {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.race-rank-select {
+  background: #0f172a;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  color: #f8fafc;
+  padding: 4px 6px;
+  font-size: 12px;
+}
+
+@media (max-width: 960px) {
+  .scoreboard-workspace-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .scoreboard-teams-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .share-mode-picker {
+    grid-template-columns: 1fr;
+  }
+}

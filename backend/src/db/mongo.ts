@@ -9,9 +9,11 @@ import type {
   PreferredTrackingDevice,
   PreferredUpdateRate,
   SessionChecksumRecord,
+  SessionScoreboard,
   SessionStatus,
   SessionTrackerClaim,
   SessionVisibility,
+  ShareLinkAccessMode,
   TrackedEntityKind,
   UserGender,
 } from '@tracking/shared';
@@ -67,6 +69,7 @@ export interface SessionDocument {
   deviceProfileIds?: string[];
   tags?: string[];
   starredByUserIds?: string[];
+  scoreboard?: SessionScoreboard;
 }
 
 export interface DeviceProfileDocument {
@@ -174,6 +177,7 @@ export interface SessionShareLinkDocument {
   _id?: ObjectId;
   sessionId: string;
   token: string;
+  accessMode?: ShareLinkAccessMode;
   createdByUserId: string;
   createdByDisplayName: string;
   expiresInMinutes: number;

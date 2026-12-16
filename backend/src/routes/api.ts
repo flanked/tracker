@@ -1513,6 +1513,7 @@ export function registerApiRoutes(
     const parsed = z
       .object({
         expiresInMinutes: z.number().min(5).max(10080).optional(),
+        accessMode: z.enum(['spectator', 'scoreboard']).optional(),
       })
       .safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -1526,6 +1527,7 @@ export function registerApiRoutes(
         sessionId,
         user,
         parsed.data.expiresInMinutes,
+        parsed.data.accessMode ?? 'spectator',
       );
       return reply.code(201).send({ shareLink });
     } catch (err) {
@@ -1619,6 +1621,115 @@ export function registerApiRoutes(
     } catch (err) {
       return reply.code(404).send({
         error: err instanceof Error ? err.message : 'Session not found.',
+      });
+    }
+  });
+
+  const scoreboardMutationSchema = z.discriminatedUnion('action', [
+    z.object({
+      action: z.literal('add_point'),
+      team: z.enum(['home', 'away']),
+      points: z.number().int().min(1).max(100),
+      label: z.string().min(1).max(60),
+      period: z.string().max(40).optional(),
+      participantIds: z.array(z.string().min(1).max(128)).max(20).optional(),
+    }),
+    z.object({
+      action: z.literal('update_point_participants'),
+      eventId: z.string().min(1).max(128),
+      participantIds: z.array(z.string().min(1).max(128)).max(20),
+    }),
+    z.object({
+      action: z.literal('remove_point'),
+      eventId: z.string().min(1).max(128),
+    }),
+    z.object({
+      action: z.literal('update_meta'),
+      homeTeamName: z.string().min(1).max(40).optional(),
+      awayTeamName: z.string().min(1).max(40).optional(),
+      period: z.string().min(1).max(40).optional(),
+    }),
+    z.object({
+      action: z.literal('set_race_order'),
+      raceOrder: z.array(z.string().min(1).max(128)).max(200),
+      movedParticipantId: z.string().min(1).max(128).optional(),
+      movedParticipantName: z.string().max(80).optional(),
+      fromPosition: z.number().int().min(1).optional(),
+      toPosition: z.number().int().min(1).optional(),
+      overtakenParticipantId: z.string().min(1).max(128).optional(),
+      overtakenParticipantName: z.string().max(80).optional(),
+    }),
+    z.object({
+      action: z.literal('remove_race_log'),
+      eventId: z.string().min(1).max(128),
+    }),
+    z.object({
+      action: z.literal('update_race_log_participant'),
+      eventId: z.string().min(1).max(128),
+      participantId: z.string().min(1).max(128),
+      participantName: z.string().min(1).max(80),
+    }),
+    z.object({
+      action: z.literal('reset_race_order'),
+      raceOrder: z.array(z.string().min(1).max(128)).max(200),
+    }),
+  ]);
+
+  /**
+   * Collaborative unauthenticated scoreboard update endpoint gated by an active
+   * private `'scoreboard'` share link token. Broadcasts changes in real time to
+   * all connected Scoreboard collaborators, Fan/Kiosk views, and Web/Mobile clients.
+   */
+  app.post('/api/v1/public/share/:token/scoreboard', async (request, reply) => {
+    const { token } = request.params as { token: string };
+    const resolved = await shareLinks.resolveActiveShareLink(token);
+    if (resolved.status === 'not_found') {
+      return reply.code(404).send({
+        error: 'Share link not found.',
+        reason: 'not_found',
+      });
+    }
+    if (resolved.status === 'revoked') {
+      return reply.code(410).send({
+        error: 'This share link has been revoked by the event creator.',
+        reason: 'revoked',
+        revokedAt: resolved.link.revokedAt,
+      });
+    }
+    if (resolved.status === 'expired') {
+      return reply.code(410).send({
+        error: 'This share link has expired.',
+        reason: 'expired',
+        expiresAt: resolved.link.expiresAt,
+      });
+    }
+    if (resolved.link.accessMode !== 'scoreboard') {
+      return reply.code(403).send({
+        error: 'This link is read-only. Use the private Scoreboard link to edit scores.',
+        reason: 'read_only',
+      });
+    }
+
+    const parsed = scoreboardMutationSchema.safeParse(request.body ?? {});
+    if (!parsed.success) {
+      return reply.code(400).send({
+        error: 'Invalid scoreboard update payload.',
+        issues: parsed.error.issues,
+      });
+    }
+
+    try {
+      const scoreboard = await tracking.applyScoreboardMutation(
+        resolved.link.sessionId,
+        parsed.data,
+      );
+      hub.broadcastSessionScoreboard(resolved.link.sessionId, scoreboard);
+      return { scoreboard };
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to update scoreboard';
+      return reply.code(msg.toLowerCase().includes('not found') ? 404 : 400).send({
+        error: msg,
       });
     }
   });

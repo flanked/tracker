@@ -6,6 +6,7 @@ import {
   MAX_SHARE_LINK_EXPIRY_MINUTES,
   MIN_SHARE_LINK_EXPIRY_MINUTES,
   type SessionShareLink,
+  type ShareLinkAccessMode,
   type UserProfile,
 } from '@tracking/shared';
 import type {
@@ -20,11 +21,15 @@ function toSessionShareLink(
 ): SessionShareLink {
   const baseUrl = publicWebUrl.replace(/\/$/, '');
   const active = !doc.revokedAt && doc.expiresAt.getTime() > nowMs;
+  const accessMode: ShareLinkAccessMode =
+    doc.accessMode === 'scoreboard' ? 'scoreboard' : 'spectator';
+  const suffix = accessMode === 'scoreboard' ? '/scoreboard' : '';
   return {
     id: doc._id?.toHexString() ?? '',
     sessionId: doc.sessionId,
     token: doc.token,
-    shareUrl: `${baseUrl}/share/${encodeURIComponent(doc.token)}`,
+    accessMode,
+    shareUrl: `${baseUrl}/share/${encodeURIComponent(doc.token)}${suffix}`,
     createdByUserId: doc.createdByUserId,
     createdByDisplayName: doc.createdByDisplayName,
     expiresInMinutes: doc.expiresInMinutes,
@@ -71,6 +76,7 @@ export class ShareLinkService {
     sessionId: string,
     actor: UserProfile,
     rawExpiresInMinutes?: number,
+    accessMode: ShareLinkAccessMode = 'spectator',
   ): Promise<SessionShareLink> {
     await this.requireCreatorOrSuperuser(sessionId, actor);
 
@@ -92,10 +98,13 @@ export class ShareLinkService {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + parsed * 60_000);
     const token = crypto.randomBytes(18).toString('base64url');
+    const normalizedMode: ShareLinkAccessMode =
+      accessMode === 'scoreboard' ? 'scoreboard' : 'spectator';
 
     const doc: SessionShareLinkDocument = {
       sessionId,
       token,
+      accessMode: normalizedMode,
       createdByUserId: actor.id,
       createdByDisplayName: actor.displayName,
       expiresInMinutes: parsed,

@@ -319,6 +319,8 @@ export interface TrackingSession {
   tags?: string[];
   /** True when the currently authenticated user has starred this session. */
   starred?: boolean;
+  /** Optional sport-specific collaborative scoreboard (team score & log, or racing order & log). */
+  scoreboard?: SessionScoreboard;
   updatedAt: string;
 }
 
@@ -680,6 +682,11 @@ export type WsServerMessage =
       triggeredByName?: string;
     }
   | { type: 'session:deleted'; sessionId: string }
+  | {
+      type: 'session:scoreboard';
+      sessionId: string;
+      scoreboard: SessionScoreboard;
+    }
   | { type: 'geofence:alert'; data: GeofenceAlertEvent }
   | { type: 'error'; message: string };
 
@@ -1888,10 +1895,267 @@ export const MAX_SHARE_LINK_EXPIRY_MINUTES = 10080; // 7 days
 export const SPRINT_INTERVAL_SECONDS = 3;
 export const MOVING_SPEED_THRESHOLD_MPS = 0.5;
 
+export type ShareLinkAccessMode = 'spectator' | 'scoreboard';
+
+export type ScoreboardSportKind = 'team' | 'racing';
+export type ScoreboardTeamSide = 'home' | 'away';
+
+export interface ScoreboardPointAction {
+  points: number;
+  label: string;
+  shortLabel: string;
+}
+
+export interface SportScoreboardPreset {
+  sport: ActivityType;
+  mode: ScoreboardSportKind;
+  sportLabel: string;
+  unitLabel: string;
+  periods: string[];
+  defaultPeriod: string;
+  actions: ScoreboardPointAction[];
+}
+
+export interface ScoreboardPointEvent {
+  id: string;
+  team: ScoreboardTeamSide;
+  points: number;
+  label: string;
+  period?: string;
+  timestamp: string;
+  /** Ordered participant IDs: index 0 receives the points (scorer), indices 1+ receive assists. */
+  participantIds: string[];
+  scorerUserId?: string;
+  assistUserIds?: string[];
+}
+
+export interface RacePositionChangeEvent {
+  id: string;
+  timestamp: string;
+  participantId: string;
+  participantName: string;
+  fromPosition: number;
+  toPosition: number;
+  overtakenParticipantId?: string;
+  overtakenParticipantName?: string;
+}
+
+export interface SessionScoreboard {
+  mode: ScoreboardSportKind;
+  sport: ActivityType;
+  homeTeamName: string;
+  awayTeamName: string;
+  homeScore: number;
+  awayScore: number;
+  period: string;
+  pointLog: ScoreboardPointEvent[];
+  /** Ordered list of participant userIds (index 0 = 1st place) for racing sports. */
+  raceOrder: string[];
+  racePositionLog: RacePositionChangeEvent[];
+  revision: number;
+  updatedAt?: string;
+}
+
+export type ScoreboardMutationRequest =
+  | {
+      action: 'add_point';
+      team: ScoreboardTeamSide;
+      points: number;
+      label: string;
+      period?: string;
+      participantIds?: string[];
+    }
+  | {
+      action: 'update_point_participants';
+      eventId: string;
+      participantIds: string[];
+    }
+  | {
+      action: 'remove_point';
+      eventId: string;
+    }
+  | {
+      action: 'update_meta';
+      homeTeamName?: string;
+      awayTeamName?: string;
+      period?: string;
+    }
+  | {
+      action: 'set_race_order';
+      raceOrder: string[];
+      movedParticipantId?: string;
+      movedParticipantName?: string;
+      fromPosition?: number;
+      toPosition?: number;
+      overtakenParticipantId?: string;
+      overtakenParticipantName?: string;
+    }
+  | {
+      action: 'remove_race_log';
+      eventId: string;
+    }
+  | {
+      action: 'update_race_log_participant';
+      eventId: string;
+      participantId: string;
+      participantName: string;
+    }
+  | {
+      action: 'reset_race_order';
+      raceOrder: string[];
+    };
+
+export function isRacingActivityType(activityType: ActivityType): boolean {
+  return (
+    activityType === 'running' ||
+    activityType === 'walking' ||
+    activityType === 'cycling' ||
+    activityType === 'skiing' ||
+    activityType === 'hiking'
+  );
+}
+
+export function getSportScoreboardPreset(
+  activityType: ActivityType,
+): SportScoreboardPreset {
+  switch (activityType) {
+    case 'soccer':
+      return {
+        sport: 'soccer',
+        mode: 'team',
+        sportLabel: 'Soccer',
+        unitLabel: 'Goals',
+        periods: ['1st Half', '2nd Half', 'ET', 'PK', 'Final'],
+        defaultPeriod: '1st Half',
+        actions: [{ points: 1, label: 'Goal', shortLabel: '+1 Goal' }],
+      };
+    case 'football':
+      return {
+        sport: 'football',
+        mode: 'team',
+        sportLabel: 'Football',
+        unitLabel: 'Points',
+        periods: ['Q1', 'Q2', 'Q3', 'Q4', 'OT', 'Final'],
+        defaultPeriod: 'Q1',
+        actions: [
+          { points: 6, label: 'Touchdown', shortLabel: '+6 TD' },
+          { points: 1, label: 'Extra Point', shortLabel: '+1 XP' },
+          { points: 2, label: '2-Pt Conv', shortLabel: '+2 2PT' },
+          { points: 3, label: 'Field Goal', shortLabel: '+3 FG' },
+          { points: 2, label: 'Safety', shortLabel: '+2 Safety' },
+        ],
+      };
+    case 'running':
+    case 'walking':
+    case 'cycling':
+    case 'skiing':
+    case 'hiking': {
+      const labelMap: Record<
+        'running' | 'walking' | 'cycling' | 'skiing' | 'hiking',
+        string
+      > = {
+        running: 'Running Race',
+        walking: 'Walking Race',
+        cycling: 'Cycling Race',
+        skiing: 'Skiing Race',
+        hiking: 'Trail Race',
+      };
+      return {
+        sport: activityType,
+        mode: 'racing',
+        sportLabel: labelMap[activityType],
+        unitLabel: 'Position',
+        periods: ['Start', 'In Progress', 'Final Lap', 'Finished'],
+        defaultPeriod: 'In Progress',
+        actions: [],
+      };
+    }
+    default:
+      return {
+        sport: 'other',
+        mode: 'team',
+        sportLabel: 'Match',
+        unitLabel: 'Points',
+        periods: ['P1', 'P2', 'P3', 'OT', 'Final'],
+        defaultPeriod: 'P1',
+        actions: [
+          { points: 1, label: 'Point', shortLabel: '+1' },
+          { points: 2, label: '2 Points', shortLabel: '+2' },
+          { points: 3, label: '3 Points', shortLabel: '+3' },
+        ],
+      };
+  }
+}
+
+export function createInitialScoreboard(
+  activityType: ActivityType,
+  initialRaceOrder: string[] = [],
+): SessionScoreboard {
+  const preset = getSportScoreboardPreset(activityType);
+  return {
+    mode: preset.mode,
+    sport: activityType,
+    homeTeamName: 'Home',
+    awayTeamName: 'Away',
+    homeScore: 0,
+    awayScore: 0,
+    period: preset.defaultPeriod,
+    pointLog: [],
+    raceOrder: Array.from(new Set(initialRaceOrder)),
+    racePositionLog: [],
+    revision: 0,
+  };
+}
+
+export function hasActiveScoreboard(
+  scoreboard?: SessionScoreboard | null,
+): boolean {
+  if (!scoreboard) return false;
+  return Boolean(
+    scoreboard.revision > 0 ||
+      scoreboard.updatedAt ||
+      scoreboard.pointLog.length > 0 ||
+      scoreboard.racePositionLog.length > 0 ||
+      scoreboard.raceOrder.length > 0,
+  );
+}
+
+export interface PlayerScoreTally {
+  userId: string;
+  points: number;
+  scoringEvents: number;
+  assists: number;
+}
+
+export function computePlayerScoreTallies(
+  pointLog: ScoreboardPointEvent[],
+): Record<string, PlayerScoreTally> {
+  const map: Record<string, PlayerScoreTally> = {};
+  const ensure = (uid: string) => {
+    if (!map[uid]) {
+      map[uid] = { userId: uid, points: 0, scoringEvents: 0, assists: 0 };
+    }
+    return map[uid];
+  };
+  for (const ev of pointLog) {
+    const ids = ev.participantIds ?? [];
+    if (ids.length === 0) continue;
+    const scorer = ensure(ids[0]);
+    scorer.points += ev.points;
+    scorer.scoringEvents += 1;
+    for (let i = 1; i < ids.length; i += 1) {
+      const assister = ensure(ids[i]);
+      assister.assists += 1;
+    }
+  }
+  return map;
+}
+
 export interface SessionShareLink {
   id: string;
   sessionId: string;
   token: string;
+  accessMode: ShareLinkAccessMode;
   shareUrl: string;
   createdByUserId: string;
   createdByDisplayName: string;
@@ -1905,6 +2169,8 @@ export interface SessionShareLink {
 export interface CreateSessionShareLinkRequest {
   /** Duration in minutes until link expires (defaults to 120 = 2 hours). */
   expiresInMinutes?: number;
+  /** 'spectator' (read-only Fan/Kiosk) or 'scoreboard' (private collaborative scoreboard). */
+  accessMode?: ShareLinkAccessMode;
 }
 
 export interface PublicShareSessionSummary {
@@ -1922,6 +2188,7 @@ export interface PublicShareSessionSummary {
   scheduledEndAt?: string;
   startedAt: string;
   endedAt?: string;
+  scoreboard?: SessionScoreboard;
   updatedAt: string;
 }
 
