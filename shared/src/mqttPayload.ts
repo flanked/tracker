@@ -9,6 +9,151 @@ export const SQLITE_FLUSH_BATCH_SIZE = 1000;
 export const SQLITE_MAX_CACHED_POINTS = 50_000;
 export const MQTT_RETRY_INITIAL_MS = 1000;
 export const MQTT_RETRY_MAX_MS = 10_000;
+export const MQTT_DEFAULT_TCP_TLS_PORT = 8883;
+export const MQTT_DEFAULT_TCP_PORT = 1883;
+export const MQTT_DEFAULT_WS_TLS_PORT = 443;
+export const MQTT_DEFAULT_WS_PORT = 80;
+
+export type MqttTransportKind = 'tcp_tls' | 'tcp' | 'ws_tls' | 'ws';
+
+export interface MqttTransportCandidate {
+  kind: MqttTransportKind;
+  url: string;
+  host: string;
+  port: number;
+  tls: boolean;
+  /** True outside production mode so self-signed/untrusted dev certs connect with zero errors. */
+  allowUntrustedCert: boolean;
+  label: string;
+}
+
+function parseUrlParts(raw?: string | null): {
+  scheme: string;
+  host: string;
+  port: number | null;
+  path: string;
+} | null {
+  const trimmed = (raw ?? '').trim();
+  if (!trimmed) return null;
+  const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/([^/:?#]+)(?::(\d+))?(\/[^?#]*)?/.exec(
+    trimmed,
+  );
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  const host = m[2];
+  const port = m[3] ? Number.parseInt(m[3], 10) : null;
+  const path = m[4] || '';
+  return {
+    scheme,
+    host,
+    port: port !== null && Number.isFinite(port) && port > 0 ? port : null,
+    path,
+  };
+}
+
+/**
+ * Builds the prioritized MQTT transport fallback list for mobile clients (Phone & Wear OS):
+ *  1. Direct TCP over TLS (`mqtts://<host>:8883`)
+ *  2. Direct TCP plain (`mqtt://<host>:1883`) — non-production fallback only
+ *  3. WebSocket over TLS (`wss://<host>/mqtt`, port 443)
+ *  4. WebSocket plain (`ws://<host>/mqtt`, port 80) — non-production fallback only
+ *
+ * When `productionMode` is false, TLS connections set `allowUntrustedCert: true` so
+ * self-signed testing certificates succeed without certificate errors.
+ */
+export function resolveMobileMqttCandidates(opts: {
+  apiBaseUrl?: string;
+  explicitUrl?: string;
+  productionMode: boolean;
+  tcpTlsPort?: number;
+  tcpPort?: number;
+  wsTlsPort?: number;
+  wsPort?: number;
+  wsPath?: string;
+}): MqttTransportCandidate[] {
+  const explicit = parseUrlParts(opts.explicitUrl);
+  const api = parseUrlParts(opts.apiBaseUrl);
+  const host = explicit?.host || api?.host || 'localhost';
+
+  const tcpTlsPort =
+    explicit?.scheme === 'mqtts' && explicit.port
+      ? explicit.port
+      : (opts.tcpTlsPort ?? MQTT_DEFAULT_TCP_TLS_PORT);
+  const tcpPort =
+    explicit?.scheme === 'mqtt' && explicit.port
+      ? explicit.port
+      : (opts.tcpPort ?? MQTT_DEFAULT_TCP_PORT);
+  const wsPath =
+    (explicit?.scheme === 'wss' || explicit?.scheme === 'ws') && explicit.path
+      ? explicit.path
+      : (opts.wsPath ?? '/mqtt');
+  const wsTlsPort =
+    explicit?.scheme === 'wss' && explicit.port
+      ? explicit.port
+      : api?.scheme === 'https' && api.port
+        ? api.port
+        : (opts.wsTlsPort ?? MQTT_DEFAULT_WS_TLS_PORT);
+  const wsPort =
+    explicit?.scheme === 'ws' && explicit.port
+      ? explicit.port
+      : (opts.wsPort ?? MQTT_DEFAULT_WS_PORT);
+
+  const allowUntrustedCert = !opts.productionMode;
+  const wsTlsUrl =
+    wsTlsPort === 443
+      ? `wss://${host}${wsPath}`
+      : `wss://${host}:${wsTlsPort}${wsPath}`;
+  const wsUrl =
+    wsPort === 80 ? `ws://${host}${wsPath}` : `ws://${host}:${wsPort}${wsPath}`;
+
+  const candidates: MqttTransportCandidate[] = [
+    {
+      kind: 'tcp_tls',
+      url: `mqtts://${host}:${tcpTlsPort}`,
+      host,
+      port: tcpTlsPort,
+      tls: true,
+      allowUntrustedCert,
+      label: `TCP TLS (:${tcpTlsPort})`,
+    },
+  ];
+
+  if (!opts.productionMode) {
+    candidates.push({
+      kind: 'tcp',
+      url: `mqtt://${host}:${tcpPort}`,
+      host,
+      port: tcpPort,
+      tls: false,
+      allowUntrustedCert: false,
+      label: `TCP (:${tcpPort})`,
+    });
+  }
+
+  candidates.push({
+    kind: 'ws_tls',
+    url: wsTlsUrl,
+    host,
+    port: wsTlsPort,
+    tls: true,
+    allowUntrustedCert,
+    label: `WSS (:${wsTlsPort})`,
+  });
+
+  if (!opts.productionMode) {
+    candidates.push({
+      kind: 'ws',
+      url: wsUrl,
+      host,
+      port: wsPort,
+      tls: false,
+      allowUntrustedCert: false,
+      label: `WS (:${wsPort})`,
+    });
+  }
+
+  return candidates;
+}
 
 /**
  * Exponential retry backoff capped at `maxMs` (default 10s: 1s -> 2s -> 4s -> 8s -> 10s).
@@ -636,6 +781,8 @@ export interface DecodedMqttControlPackets {
   unsubAckPacketIds: number[];
   publishes: DecodedMqttPublishPacket[];
   hasPingResp: boolean;
+  /** Number of bytes fully consumed from the input buffer (for TCP stream framing). */
+  consumedBytes: number;
 }
 
 /**
@@ -720,5 +867,6 @@ export function decodeMqtt311ControlPackets(
     unsubAckPacketIds,
     publishes,
     hasPingResp,
+    consumedBytes: offset,
   };
 }

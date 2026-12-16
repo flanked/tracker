@@ -1,3 +1,5 @@
+import { DeviceEventEmitter, NativeModules, Platform, type EmitterSubscription } from 'react-native';
+import { fromByteArray, toByteArray } from 'base64-js';
 import {
   computeRetryBackoffMs,
   decodeMqtt311ControlPackets,
@@ -12,18 +14,51 @@ import {
   MQTT_RETRY_MAX_MS,
   parseSessionStateMqttMessage,
   parseSessionStateTopic,
+  resolveMobileMqttCandidates,
   sessionStateTopic,
   userTrackingTopic,
+  type MqttTransportCandidate,
   type SessionStateMqttMessage,
   type TelemetryIngestPayload,
 } from '@tracking/shared';
-import type { EndpointConfig } from '../config/env';
+import { IS_PRODUCTION_BUILD, type EndpointConfig } from '../config/env';
+
+interface NativeMqttSocketModule {
+  connectTcp(
+    connectionId: string,
+    host: string,
+    port: number,
+    useTls: boolean,
+    allowUntrustedCert: boolean,
+    timeoutMs: number,
+  ): Promise<boolean>;
+  connectWebSocket(
+    connectionId: string,
+    url: string,
+    allowUntrustedCert: boolean,
+    timeoutMs: number,
+  ): Promise<boolean>;
+  send(connectionId: string, payloadBase64: string): Promise<boolean>;
+  close(connectionId: string): void;
+}
+
+interface NativeSocketEvent {
+  connectionId: string;
+  type: 'open' | 'data' | 'error' | 'close';
+  payloadBase64?: string;
+  error?: string;
+}
+
+const NativeMqttSocket: NativeMqttSocketModule | undefined =
+  Platform.OS === 'android'
+    ? (NativeModules.TrackingMqttSocket as NativeMqttSocketModule | undefined)
+    : undefined;
+
+const NATIVE_SOCKET_EVENT = 'TrackingMqttSocketEvent';
 
 /**
- * Derives the Mosquitto MQTT-over-WebSocket URL from the mobile endpoint config:
- * - Explicit `config.mqttWsUrl` if set.
- * - `wss://<host>/mqtt` (port 443) when `apiBaseUrl` uses HTTPS.
- * - `ws://<host>/mqtt` (port 80) when `apiBaseUrl` uses HTTP (proxied by Nginx to Mosquitto 9003).
+ * Derives the Mosquitto MQTT-over-WebSocket URL from the mobile endpoint config
+ * (used for companion schedule sync & WebSocket fallback).
  */
 export function resolveMobileMqttWsUrl(config: EndpointConfig): string {
   if (config.mqttWsUrl && config.mqttWsUrl.trim()) {
@@ -38,6 +73,24 @@ export function resolveMobileMqttWsUrl(config: EndpointConfig): string {
   return `ws://${host}/mqtt`;
 }
 
+/**
+ * Builds the prioritized MQTT transport candidates for mobile devices:
+ *  1. Direct TCP TLS (`mqtts://<host>:8883`) — allows self-signed certs outside production
+ *  2. Direct TCP plain (`mqtt://<host>:1883`) — non-production fallback
+ *  3. WebSocket TLS (`wss://<host>/mqtt`, port 443) — allows self-signed certs outside production
+ *  4. WebSocket plain (`ws://<host>/mqtt`, port 80) — non-production fallback
+ */
+export function resolveMobileMqttTransportCandidates(
+  config: EndpointConfig,
+  productionMode: boolean = IS_PRODUCTION_BUILD,
+): MqttTransportCandidate[] {
+  return resolveMobileMqttCandidates({
+    apiBaseUrl: config.apiBaseUrl,
+    explicitUrl: config.mqttWsUrl,
+    productionMode,
+  });
+}
+
 interface PendingPubAck {
   timestampMs: number;
   resolve: (ackedTimestampMs: number) => void;
@@ -45,16 +98,35 @@ interface PendingPubAck {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface ActiveTransport {
+  readonly candidate: MqttTransportCandidate;
+  send(bytes: Uint8Array): void;
+  close(): void;
+}
+
+function concatUint8(a: Uint8Array, b: Uint8Array): Uint8Array {
+  if (a.length === 0) return b;
+  if (b.length === 0) return a;
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a, 0);
+  out.set(b, a.length);
+  return out;
+}
+
 /**
- * React Native MQTT 3.1.1 over WebSocket client with QoS 1 PUBACK tracking.
+ * React Native MQTT 3.1.1 client with automatic transport fallback & QoS 1 PUBACK tracking:
  *
- * - Publishes compact shortened-key UTF-8 JSON `track_point` payloads to `usertracking/<userId>`
- *   with **QoS 1** and tracks broker `PUBACK` acknowledgements by packet ID.
- * - Reconnects automatically with exponential backoff capped at 10 seconds
- *   (`1s -> 2s -> 4s -> 8s -> 10s`).
+ * 1. Tries direct TCP over TLS (`mqtts://<host>:8883`) first (native Android socket),
+ *    accepting self-signed certificates when NOT in production mode.
+ * 2. Falls back to direct plain TCP (`mqtt://<host>:1883`) outside production.
+ * 3. Falls back to WebSocket over TLS (`wss://<host>/mqtt`, accepting self-signed certs
+ *    outside production via native OkHttp when available), then plain WS (`ws://<host>/mqtt`).
+ * 4. Reconnects automatically with exponential backoff capped at 10 seconds
+ *    (`1s -> 2s -> 4s -> 8s -> 10s`), re-subscribing to `session/<id>/state` topics.
  */
 export class MobileMqttTrackingClient {
-  private ws: WebSocket | null = null;
+  private transport: ActiveTransport | null = null;
+  private activeCandidate: MqttTransportCandidate | null = null;
   private connected = false;
   private connecting = false;
   private stopped = true;
@@ -63,39 +135,54 @@ export class MobileMqttTrackingClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private nextPacketId = 1;
+  private nextConnSeq = 1;
+  private activeConnectionToken = 0;
+  private rxBuffer: Uint8Array = new Uint8Array(0);
   private pendingPubAcks = new Map<number, PendingPubAck>();
   private desiredSessionIds = new Set<string>();
   private activeSubscribedSessionIds = new Set<string>();
 
-  private currentUrl = '';
+  private candidates: MqttTransportCandidate[] = [];
   private currentUserId = '';
   private currentToken = '';
-  private onStatusChange?: (connected: boolean) => void;
+  private onStatusChange?: (connected: boolean, transportLabel?: string) => void;
   private onPubAck?: (timestampMs: number, packetId: number) => void;
   private onSessionState?: (msg: SessionStateMqttMessage) => void;
 
   get isConnected(): boolean {
-    return this.connected && this.ws !== null && this.ws.readyState === WebSocket.OPEN;
+    return this.connected && this.transport !== null;
+  }
+
+  get activeTransportLabel(): string | null {
+    return this.connected ? (this.activeCandidate?.label ?? null) : null;
   }
 
   connect(opts: {
-    url: string;
+    url?: string;
+    candidates?: MqttTransportCandidate[];
+    productionMode?: boolean;
     userId: string;
     authToken: string;
-    onStatusChange?: (connected: boolean) => void;
+    onStatusChange?: (connected: boolean, transportLabel?: string) => void;
     onPubAck?: (timestampMs: number, packetId: number) => void;
     onSessionState?: (msg: SessionStateMqttMessage) => void;
   }): void {
     this.disconnect();
     this.stopped = false;
     this.reconnectAttempt = 0;
-    this.currentUrl = opts.url;
+    this.candidates =
+      opts.candidates && opts.candidates.length > 0
+        ? opts.candidates
+        : resolveMobileMqttCandidates({
+            explicitUrl: opts.url,
+            productionMode: opts.productionMode ?? IS_PRODUCTION_BUILD,
+          });
     this.currentUserId = opts.userId;
     this.currentToken = opts.authToken;
     this.onStatusChange = opts.onStatusChange;
     this.onPubAck = opts.onPubAck;
     this.onSessionState = opts.onSessionState;
-    this.openSocket();
+    void this.openWithFallback();
   }
 
   /**
@@ -104,7 +191,9 @@ export class MobileMqttTrackingClient {
    */
   syncSessionStateSubscriptions(sessionIds: string[]): void {
     const nextDesired = new Set(
-      sessionIds.map((id) => id.trim()).filter((id) => Boolean(id) && !id.startsWith('local-')),
+      sessionIds
+        .map((id) => id.trim())
+        .filter((id) => Boolean(id) && !id.startsWith('local-')),
     );
     const toSubscribe: string[] = [];
     const toUnsubscribe: string[] = [];
@@ -121,7 +210,7 @@ export class MobileMqttTrackingClient {
     }
 
     this.desiredSessionIds = nextDesired;
-    if (!this.isConnected || !this.ws) return;
+    if (!this.isConnected || !this.transport) return;
 
     if (toSubscribe.length > 0) {
       try {
@@ -132,7 +221,7 @@ export class MobileMqttTrackingClient {
             qos: 0,
           })),
         });
-        this.ws.send(pkt);
+        this.transport.send(pkt);
         for (const id of toSubscribe) {
           this.activeSubscribedSessionIds.add(id);
         }
@@ -147,7 +236,7 @@ export class MobileMqttTrackingClient {
           packetId: this.allocatePacketId(),
           topics: toUnsubscribe.map((id) => sessionStateTopic(id)),
         });
-        this.ws.send(pkt);
+        this.transport.send(pkt);
         for (const id of toUnsubscribe) {
           this.activeSubscribedSessionIds.delete(id);
         }
@@ -159,7 +248,7 @@ export class MobileMqttTrackingClient {
 
   private flushSessionSubscriptions(): void {
     this.activeSubscribedSessionIds.clear();
-    if (!this.isConnected || !this.ws || this.desiredSessionIds.size === 0) return;
+    if (!this.isConnected || !this.transport || this.desiredSessionIds.size === 0) return;
     const ids = Array.from(this.desiredSessionIds);
     try {
       const pkt = encodeMqtt311Subscribe({
@@ -169,7 +258,7 @@ export class MobileMqttTrackingClient {
           qos: 0,
         })),
       });
-      this.ws.send(pkt);
+      this.transport.send(pkt);
       for (const id of ids) {
         this.activeSubscribedSessionIds.add(id);
       }
@@ -179,7 +268,7 @@ export class MobileMqttTrackingClient {
   }
 
   /**
-   * Forces an immediate socket reconnect attempt if not currently connected/connecting.
+   * Forces an immediate reconnect attempt if not currently connected/connecting.
    */
   reconnectNow(): void {
     if (this.stopped || this.isConnected || this.connecting) return;
@@ -187,13 +276,17 @@ export class MobileMqttTrackingClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.openSocket();
+    void this.openWithFallback();
   }
 
   disconnect(): void {
     this.stopped = true;
     this.connected = false;
     this.connecting = false;
+    this.activeConnectionToken += 1;
+    this.activeCandidate = null;
+    this.rxBuffer = new Uint8Array(0);
+    this.activeSubscribedSessionIds.clear();
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
@@ -203,16 +296,15 @@ export class MobileMqttTrackingClient {
       this.reconnectTimer = null;
     }
     this.rejectAllPending(new Error('MQTT socket disconnected'));
-    if (this.ws) {
+    if (this.transport) {
+      const old = this.transport;
+      this.transport = null;
       try {
-        if (this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(encodeMqtt311Disconnect());
-        }
-        this.ws.close();
+        old.send(encodeMqtt311Disconnect());
+        old.close();
       } catch {
         // ignore
       }
-      this.ws = null;
     }
     this.onStatusChange?.(false);
   }
@@ -248,95 +340,345 @@ export class MobileMqttTrackingClient {
     );
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
-      this.openSocket();
+      void this.openWithFallback();
     }, delayMs);
   }
 
-  private openSocket(): void {
-    if (this.stopped || !this.currentUrl || !this.currentUserId || this.connecting) return;
-    this.connecting = true;
-    try {
-      const sock = new WebSocket(this.currentUrl, ['mqtt']);
-      sock.binaryType = 'arraybuffer';
-      this.ws = sock;
+  private handleIncomingChunk(bytes: Uint8Array, connToken: number): void {
+    if (connToken !== this.activeConnectionToken) return;
+    this.rxBuffer = concatUint8(this.rxBuffer, bytes);
+    const decoded = decodeMqtt311ControlPackets(this.rxBuffer);
+    if (decoded.consumedBytes > 0) {
+      this.rxBuffer = this.rxBuffer.subarray(decoded.consumedBytes);
+    }
+
+    if (decoded.hasPingResp) {
+      this.awaitingPingResp = false;
+    }
+
+    for (const pid of decoded.pubAckPacketIds) {
+      const pending = this.pendingPubAcks.get(pid);
+      if (pending) {
+        this.pendingPubAcks.delete(pid);
+        clearTimeout(pending.timer);
+        this.onPubAck?.(pending.timestampMs, pid);
+        pending.resolve(pending.timestampMs);
+      }
+    }
+
+    for (const pub of decoded.publishes) {
+      const sid = parseSessionStateTopic(pub.topic);
+      if (!sid) continue;
+      const parsed = parseSessionStateMqttMessage(pub.payloadText, sid);
+      if (parsed) {
+        this.onSessionState?.(parsed);
+      }
+    }
+  }
+
+  private handleActiveDrop(connToken: number): void {
+    if (connToken !== this.activeConnectionToken) return;
+    const wasConnected = this.connected;
+    this.connected = false;
+    this.connecting = false;
+    this.activeCandidate = null;
+    this.rxBuffer = new Uint8Array(0);
+    this.activeSubscribedSessionIds.clear();
+    if (this.keepAliveTimer) {
+      clearInterval(this.keepAliveTimer);
+      this.keepAliveTimer = null;
+    }
+    if (this.transport) {
+      const old = this.transport;
+      this.transport = null;
+      try {
+        old.close();
+      } catch {
+        // ignore
+      }
+    }
+    this.rejectAllPending(new Error('MQTT connection dropped before PUBACK'));
+    if (wasConnected) {
+      this.onStatusChange?.(false);
+    }
+    this.scheduleReconnect();
+  }
+
+  /**
+   * Attempts a single transport candidate (native TCP/TLS, native WSS/WS, or JS WebSocket)
+   * and resolves with the live `ActiveTransport` ONLY after MQTT `CONNACK (0x00)` succeeds.
+   */
+  private tryCandidate(
+    candidate: MqttTransportCandidate,
+    connToken: number,
+    timeoutMs = 4500,
+  ): Promise<ActiveTransport | null> {
+    const isTcp = candidate.kind === 'tcp_tls' || candidate.kind === 'tcp';
+    if (isTcp && !NativeMqttSocket) {
+      return Promise.resolve(null);
+    }
+
+    const connectPkt = encodeMqtt311Connect({
+      clientId: `mobile-${this.currentUserId}-${Date.now() % 10000}`,
+      username: this.currentUserId,
+      password: this.currentToken,
+      keepAliveSeconds: 30,
+      cleanSession: true,
+    });
+
+    // Prefer native Android socket for TCP/TLS AND for TLS WebSocket (so untrusted self-signed certs work!)
+    if (NativeMqttSocket && (isTcp || candidate.tls || candidate.allowUntrustedCert)) {
+      return this.tryNativeCandidate(candidate, connectPkt, connToken, timeoutMs);
+    }
+
+    return this.tryJsWebSocketCandidate(candidate, connectPkt, connToken, timeoutMs);
+  }
+
+  private tryNativeCandidate(
+    candidate: MqttTransportCandidate,
+    connectPkt: Uint8Array,
+    connToken: number,
+    timeoutMs: number,
+  ): Promise<ActiveTransport | null> {
+    const native = NativeMqttSocket;
+    if (!native) return Promise.resolve(null);
+
+    const connId = `mqtt-${this.nextConnSeq++}`;
+    return new Promise<ActiveTransport | null>((resolve) => {
+      let settled = false;
+      let handshakeBuf: Uint8Array = new Uint8Array(0);
+      let sub: EmitterSubscription | null = null;
+
+      const transport: ActiveTransport = {
+        candidate,
+        send: (bytes) => {
+          void native.send(connId, fromByteArray(bytes)).catch(() => {});
+        },
+        close: () => {
+          sub?.remove();
+          sub = null;
+          native.close(connId);
+        },
+      };
+
+      const fail = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        transport.close();
+        resolve(null);
+      };
+
+      const timer = setTimeout(fail, timeoutMs);
+
+      sub = DeviceEventEmitter.addListener(
+        NATIVE_SOCKET_EVENT,
+        (ev: NativeSocketEvent) => {
+          if (!ev || ev.connectionId !== connId) return;
+          if (ev.type === 'data' && ev.payloadBase64) {
+            const chunk = toByteArray(ev.payloadBase64);
+            if (!settled) {
+              handshakeBuf = concatUint8(handshakeBuf, chunk);
+              const decoded = decodeMqtt311ControlPackets(handshakeBuf);
+              if (decoded.consumedBytes > 0) {
+                handshakeBuf = handshakeBuf.subarray(decoded.consumedBytes);
+              }
+              if (decoded.connAckCode !== null) {
+                if (decoded.connAckCode === 0x00) {
+                  settled = true;
+                  clearTimeout(timer);
+                  if (handshakeBuf.length > 0) {
+                    this.rxBuffer = concatUint8(this.rxBuffer, handshakeBuf);
+                  }
+                  resolve(transport);
+                } else {
+                  fail();
+                }
+              }
+            } else {
+              this.handleIncomingChunk(chunk, connToken);
+            }
+          } else if (ev.type === 'error' || ev.type === 'close') {
+            if (!settled) {
+              fail();
+            } else {
+              sub?.remove();
+              sub = null;
+              this.handleActiveDrop(connToken);
+            }
+          }
+        },
+      );
+
+      const connectPromise =
+        candidate.kind === 'tcp_tls' || candidate.kind === 'tcp'
+          ? native.connectTcp(
+              connId,
+              candidate.host,
+              candidate.port,
+              candidate.tls,
+              candidate.allowUntrustedCert,
+              timeoutMs,
+            )
+          : native.connectWebSocket(
+              connId,
+              candidate.url,
+              candidate.allowUntrustedCert,
+              timeoutMs,
+            );
+
+      connectPromise
+        .then(() => {
+          if (settled || this.stopped || connToken !== this.activeConnectionToken) {
+            fail();
+            return;
+          }
+          transport.send(connectPkt);
+        })
+        .catch(() => {
+          fail();
+        });
+    });
+  }
+
+  private tryJsWebSocketCandidate(
+    candidate: MqttTransportCandidate,
+    connectPkt: Uint8Array,
+    connToken: number,
+    timeoutMs: number,
+  ): Promise<ActiveTransport | null> {
+    return new Promise<ActiveTransport | null>((resolve) => {
+      let settled = false;
+      let handshakeBuf: Uint8Array = new Uint8Array(0);
+      let sock: WebSocket;
+      try {
+        sock = new WebSocket(candidate.url, ['mqtt']);
+        sock.binaryType = 'arraybuffer';
+      } catch {
+        resolve(null);
+        return;
+      }
+
+      const transport: ActiveTransport = {
+        candidate,
+        send: (bytes) => {
+          if (sock.readyState === WebSocket.OPEN) {
+            sock.send(bytes);
+          }
+        },
+        close: () => {
+          try {
+            sock.close();
+          } catch {
+            // ignore
+          }
+        },
+      };
+
+      const fail = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        transport.close();
+        resolve(null);
+      };
+
+      const timer = setTimeout(fail, timeoutMs);
 
       sock.onopen = () => {
-        const connectPkt = encodeMqtt311Connect({
-          clientId: `mobile-${this.currentUserId}-${Date.now() % 10000}`,
-          username: this.currentUserId,
-          password: this.currentToken,
-          keepAliveSeconds: 30,
-          cleanSession: true,
-        });
-        sock.send(connectPkt);
+        if (settled || this.stopped || connToken !== this.activeConnectionToken) {
+          fail();
+          return;
+        }
+        try {
+          sock.send(connectPkt);
+        } catch {
+          fail();
+        }
       };
 
       sock.onmessage = (event) => {
         if (!(event.data instanceof ArrayBuffer)) return;
-        const bytes = new Uint8Array(event.data);
-        const decoded = decodeMqtt311ControlPackets(bytes);
-
-        if (decoded.hasPingResp) {
-          this.awaitingPingResp = false;
-        }
-
-        if (decoded.connAckCode !== null) {
-          this.connecting = false;
-          if (decoded.connAckCode === 0x00) {
-            this.connected = true;
-            this.reconnectAttempt = 0;
-            this.onStatusChange?.(true);
-            this.startKeepAlive();
-            this.flushSessionSubscriptions();
-          } else {
-            sock.close();
-            return;
+        const chunk = new Uint8Array(event.data);
+        if (!settled) {
+          handshakeBuf = concatUint8(handshakeBuf, chunk);
+          const decoded = decodeMqtt311ControlPackets(handshakeBuf);
+          if (decoded.consumedBytes > 0) {
+            handshakeBuf = handshakeBuf.subarray(decoded.consumedBytes);
           }
-        }
-
-        for (const pid of decoded.pubAckPacketIds) {
-          const pending = this.pendingPubAcks.get(pid);
-          if (pending) {
-            this.pendingPubAcks.delete(pid);
-            clearTimeout(pending.timer);
-            this.onPubAck?.(pending.timestampMs, pid);
-            pending.resolve(pending.timestampMs);
+          if (decoded.connAckCode !== null) {
+            if (decoded.connAckCode === 0x00) {
+              settled = true;
+              clearTimeout(timer);
+              if (handshakeBuf.length > 0) {
+                this.rxBuffer = concatUint8(this.rxBuffer, handshakeBuf);
+              }
+              resolve(transport);
+            } else {
+              fail();
+            }
           }
-        }
-
-        for (const pub of decoded.publishes) {
-          const sid = parseSessionStateTopic(pub.topic);
-          if (!sid) continue;
-          const parsed = parseSessionStateMqttMessage(pub.payloadText, sid);
-          if (parsed) {
-            this.onSessionState?.(parsed);
-          }
+        } else {
+          this.handleIncomingChunk(chunk, connToken);
         }
       };
 
-      const handleDrop = () => {
-        const wasConnected = this.connected;
-        this.connected = false;
+      const onDrop = () => {
+        if (!settled) {
+          fail();
+        } else {
+          this.handleActiveDrop(connToken);
+        }
+      };
+
+      sock.onerror = onDrop;
+      sock.onclose = onDrop;
+    });
+  }
+
+  private async openWithFallback(): Promise<void> {
+    if (
+      this.stopped ||
+      this.connecting ||
+      this.candidates.length === 0 ||
+      !this.currentUserId
+    ) {
+      return;
+    }
+
+    this.connecting = true;
+    const connToken = ++this.activeConnectionToken;
+    this.rxBuffer = new Uint8Array(0);
+
+    for (const candidate of this.candidates) {
+      if (this.stopped || connToken !== this.activeConnectionToken) {
         this.connecting = false;
-        this.activeSubscribedSessionIds.clear();
-        if (this.keepAliveTimer) {
-          clearInterval(this.keepAliveTimer);
-          this.keepAliveTimer = null;
+        return;
+      }
+      const live = await this.tryCandidate(candidate, connToken);
+      if (live) {
+        if (this.stopped || connToken !== this.activeConnectionToken) {
+          live.close();
+          this.connecting = false;
+          return;
         }
-        if (this.ws === sock) {
-          this.ws = null;
-        }
-        this.rejectAllPending(new Error('MQTT connection dropped before PUBACK'));
-        if (wasConnected) {
-          this.onStatusChange?.(false);
-        }
-        this.scheduleReconnect();
-      };
+        this.transport = live;
+        this.activeCandidate = candidate;
+        this.connected = true;
+        this.connecting = false;
+        this.reconnectAttempt = 0;
+        this.onStatusChange?.(true, candidate.label);
+        this.startKeepAlive();
+        this.flushSessionSubscriptions();
+        return;
+      }
+    }
 
-      sock.onerror = handleDrop;
-      sock.onclose = handleDrop;
-    } catch {
+    if (connToken === this.activeConnectionToken) {
       this.connecting = false;
+      this.connected = false;
+      this.activeCandidate = null;
+      this.onStatusChange?.(false);
       this.scheduleReconnect();
     }
   }
@@ -345,24 +687,16 @@ export class MobileMqttTrackingClient {
     if (this.keepAliveTimer) clearInterval(this.keepAliveTimer);
     this.awaitingPingResp = false;
     this.keepAliveTimer = setInterval(() => {
-      if (!this.connected || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (!this.connected || !this.transport) return;
       if (this.awaitingPingResp) {
-        try {
-          this.ws.close();
-        } catch {
-          // ignore
-        }
+        this.handleActiveDrop(this.activeConnectionToken);
         return;
       }
       this.awaitingPingResp = true;
       try {
-        this.ws.send(encodeMqtt311PingReq());
+        this.transport.send(encodeMqtt311PingReq());
       } catch {
-        try {
-          this.ws.close();
-        } catch {
-          // ignore
-        }
+        this.handleActiveDrop(this.activeConnectionToken);
       }
     }, 20_000);
   }
@@ -377,7 +711,7 @@ export class MobileMqttTrackingClient {
     sample: TelemetryIngestPayload,
     ackTimeoutMs = 5000,
   ): Promise<number> {
-    if (!this.isConnected || !this.ws) {
+    if (!this.isConnected || !this.transport) {
       return Promise.reject(new Error('MQTT socket not connected'));
     }
 
@@ -441,7 +775,7 @@ export class MobileMqttTrackingClient {
       });
 
       try {
-        this.ws!.send(publishPkt);
+        this.transport!.send(publishPkt);
       } catch (err) {
         clearTimeout(timer);
         this.pendingPubAcks.delete(packetId);

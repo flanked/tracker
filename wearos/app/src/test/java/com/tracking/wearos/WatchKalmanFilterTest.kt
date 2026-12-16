@@ -77,4 +77,36 @@ class WatchKalmanFilterTest {
         val httpCfg = explicit.copy(backendBaseUrl = "http://192.168.1.10", mqttWsUrl = null)
         assertEquals("ws://192.168.1.10/mqtt", WatchMqttQos1Client.resolveMqttWsUrl(httpCfg))
     }
+
+    @Test
+    fun mqttCandidatesOrderTcpTlsFirstAndRespectProductionMode() {
+        val cfg = CompanionConfig(
+            backendBaseUrl = "http://192.168.1.10",
+            authToken = "tok",
+            userId = "u1",
+            userDisplayName = "Nate",
+            userEmail = "nate@test.internal",
+            mqttWsUrl = null,
+        )
+
+        val devCandidates = WatchMqttQos1Client.resolveMqttCandidates(cfg, productionMode = false)
+        assertEquals(4, devCandidates.size)
+        assertEquals(WatchMqttQos1Client.TransportKind.TCP_TLS, devCandidates[0].kind)
+        assertEquals("mqtts://192.168.1.10:8883", devCandidates[0].url)
+        assertTrue(devCandidates[0].allowUntrustedCert)
+        assertEquals(WatchMqttQos1Client.TransportKind.TCP, devCandidates[1].kind)
+        assertEquals("mqtt://192.168.1.10:1883", devCandidates[1].url)
+        assertEquals(WatchMqttQos1Client.TransportKind.WS_TLS, devCandidates[2].kind)
+        assertEquals("wss://192.168.1.10/mqtt", devCandidates[2].url)
+        assertTrue(devCandidates[2].allowUntrustedCert)
+        assertEquals(WatchMqttQos1Client.TransportKind.WS, devCandidates[3].kind)
+        assertEquals("ws://192.168.1.10/mqtt", devCandidates[3].url)
+
+        val prodCandidates = WatchMqttQos1Client.resolveMqttCandidates(cfg, productionMode = true)
+        assertEquals(2, prodCandidates.size)
+        assertEquals(WatchMqttQos1Client.TransportKind.TCP_TLS, prodCandidates[0].kind)
+        assertEquals(false, prodCandidates[0].allowUntrustedCert)
+        assertEquals(WatchMqttQos1Client.TransportKind.WS_TLS, prodCandidates[1].kind)
+        assertEquals(false, prodCandidates[1].allowUntrustedCert)
+    }
 }

@@ -16,7 +16,12 @@ android {
         versionCode = 1
         versionName = "0.2.0"
 
-        buildConfigField("String", "BACKEND_BASE_URL", "\"http://10.0.2.2:8080\"")
+        buildConfigField("String", "BACKEND_BASE_URL", "\"http://10.0.2.2\"")
+        buildConfigField(
+            "boolean",
+            "PRODUCTION_MODE",
+            (project.findProperty("productionMode")?.toString()?.equals("true", ignoreCase = true) == true).toString(),
+        )
     }
 
     signingConfigs {

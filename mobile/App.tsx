@@ -100,6 +100,7 @@ import {
 import { TrackingClient } from './src/services/trackingClient';
 import {
   MobileMqttTrackingClient,
+  resolveMobileMqttTransportCandidates,
   resolveMobileMqttWsUrl,
 } from './src/services/mqttTrackingClient';
 import { mobileSqliteTrackStore } from './src/services/sqliteTrackStore';
@@ -284,6 +285,7 @@ export default function App() {
     new MobileMqttTrackingClient(),
   );
   const [mqttConnected, setMqttConnected] = useState(false);
+  const [mqttTransportLabel, setMqttTransportLabel] = useState<string | null>(null);
   const [fifoState, setFifoState] = useState<TrackingFifoState>({
     sessionId: null,
     ackedCursorMs: 0,
@@ -582,21 +584,28 @@ export default function App() {
     [sessions],
   );
 
-  // Maintain MQTT-over-WebSocket connection (QoS 1 PUBACK cursor + 10s backoff retry + QoS 0 session/<id>/state)
+  // Maintain MQTT connection: Direct TCP TLS (:8883) -> TCP (:1883) -> WSS (:443) -> WS (:80)
+  // (QoS 1 PUBACK cursor + 10s backoff retry + QoS 0 session/<id>/state; self-signed TLS allowed outside production)
   useEffect(() => {
     const authTok = authTokenRef.current;
     if (!user || !authTok) {
       mqttTrackingClientRef.current.disconnect();
       setMqttConnected(false);
+      setMqttTransportLabel(null);
       return;
     }
-    const mqttUrl = resolveMobileMqttWsUrl(config);
+    const candidates = resolveMobileMqttTransportCandidates(
+      config,
+      IS_PRODUCTION_BUILD,
+    );
     mqttTrackingClientRef.current.connect({
-      url: mqttUrl,
+      candidates,
+      productionMode: IS_PRODUCTION_BUILD,
       userId: user.id,
       authToken: authTok,
-      onStatusChange: (connected) => {
+      onStatusChange: (connected, label) => {
         setMqttConnected(connected);
+        setMqttTransportLabel(connected ? (label ?? null) : null);
         if (connected) {
           fifoManagerRef.current?.onMqttConnected();
         }
@@ -2130,7 +2139,9 @@ export default function App() {
                   { fontSize: 10, color: mqttConnected ? '#38bdf8' : '#f59e0b' },
                 ]}
               >
-                {mqttConnected ? '● MQTT' : '○ MQTT'}
+                {mqttConnected
+                  ? `● MQTT${mqttTransportLabel ? ` ${mqttTransportLabel}` : ''}`
+                  : '○ MQTT'}
               </Text>
             </View>
             <TouchableOpacity
