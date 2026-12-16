@@ -54,11 +54,22 @@ import { WebMqttSessionStateClient } from './mqttClient';
 const TOKEN_STORAGE_KEY = 'tracking_web_token';
 const USER_WIDGET_MINIMIZED_KEY = 'tracking_web_user_widget_minimized';
 
-function getShareTokenFromUrl(): string | null {
-  const match = window.location.pathname.match(/^\/share\/([^/]+)/);
-  if (match) return decodeURIComponent(match[1]);
+function getShareRouteFromUrl(): { shareToken: string; isKiosk: boolean } | null {
   const params = new URLSearchParams(window.location.search);
-  return params.get('share');
+  const kioskQuery =
+    params.get('kiosk') === '1' || params.get('kiosk') === 'true';
+  const match = window.location.pathname.match(/^\/share\/([^/]+)(\/kiosk)?\/?$/);
+  if (match) {
+    return {
+      shareToken: decodeURIComponent(match[1]),
+      isKiosk: Boolean(match[2]) || kioskQuery,
+    };
+  }
+  const tokenParam = params.get('share');
+  if (tokenParam) {
+    return { shareToken: tokenParam, isKiosk: kioskQuery };
+  }
+  return null;
 }
 
 function getInviteTokenFromUrl(): string | null {
@@ -85,9 +96,14 @@ function getMaxAdultDateIso(): string {
 }
 
 export function App() {
-  const publicShareToken = getShareTokenFromUrl();
-  if (publicShareToken) {
-    return <PublicShareKioskPage shareToken={publicShareToken} />;
+  const shareRoute = getShareRouteFromUrl();
+  if (shareRoute) {
+    return (
+      <PublicShareKioskPage
+        shareToken={shareRoute.shareToken}
+        isKiosk={shareRoute.isKiosk}
+      />
+    );
   }
   return <PortalApp />;
 }

@@ -4,7 +4,7 @@ import {
   type SessionShareLink,
   type TrackingSession,
 } from '@tracking/shared';
-import { buildLocalShareUrl, webApi } from '../api';
+import { buildLocalKioskShareUrl, buildLocalShareUrl, webApi } from '../api';
 
 interface ShareLinkModalProps {
   token: string;
@@ -74,7 +74,7 @@ export function ShareLinkModal({
       setLatestLink(res.shareLink);
       setLinks((prev) => [res.shareLink, ...prev]);
       const url = buildLocalShareUrl(res.shareLink.token);
-      setFeedback(`Generated public Kiosk share link (${mins} min expiry).`);
+      setFeedback(`Generated public & Kiosk share links (${mins} min expiry).`);
       try {
         await navigator.clipboard.writeText(url);
       } catch {
@@ -111,11 +111,10 @@ export function ShareLinkModal({
     }
   };
 
-  const copyUrl = (shareToken: string) => {
-    const url = buildLocalShareUrl(shareToken);
+  const copyUrl = (url: string, label: string) => {
     void navigator.clipboard.writeText(url).then(
-      () => setFeedback(`Copied public link: ${url}`),
-      () => setFeedback(`Link ready: ${url}`),
+      () => setFeedback(`Copied ${label}: ${url}`),
+      () => setFeedback(`${label} ready: ${url}`),
     );
   };
 
@@ -199,39 +198,75 @@ export function ShareLinkModal({
             )}
           </div>
 
-          {latestLink && latestLink.active && (
-            <div className="dat-reveal-box">
-              <strong>Active Kiosk Share Link Ready</strong>
-              <span className="muted">
-                Expires {new Date(latestLink.expiresAt).toLocaleString()} (
-                {latestLink.expiresInMinutes} min)
-              </span>
-              <input
-                type="text"
-                readOnly
-                value={buildLocalShareUrl(latestLink.token)}
-                onFocus={(e) => e.currentTarget.select()}
-              />
-              <div className="device-profile-actions">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  onClick={() => copyUrl(latestLink.token)}
-                >
-                  Copy Link
-                </button>
-                <a
-                  href={buildLocalShareUrl(latestLink.token)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="btn-secondary"
-                  style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
-                >
-                  Open Kiosk View ↗
-                </a>
+          {latestLink && latestLink.active && (() => {
+            const fanUrl = buildLocalShareUrl(latestLink.token);
+            const kioskUrl = buildLocalKioskShareUrl(latestLink.token);
+            return (
+              <div className="dat-reveal-box">
+                <strong>Share Links Ready</strong>
+                <span className="muted">
+                  Expires {new Date(latestLink.expiresAt).toLocaleString()} (
+                  {latestLink.expiresInMinutes} min)
+                </span>
+
+                <label className="field-label" style={{ marginTop: 4 }}>
+                  Public Fan / Spectator URL (map &amp; players focus, scrollable charts below)
+                  <input
+                    type="text"
+                    readOnly
+                    value={fanUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </label>
+                <div className="device-profile-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => copyUrl(fanUrl, 'Public Fan URL')}
+                  >
+                    Copy Fan URL
+                  </button>
+                  <a
+                    href={fanUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-secondary"
+                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                  >
+                    Open Fan View ↗
+                  </a>
+                </div>
+
+                <label className="field-label" style={{ marginTop: 8 }}>
+                  📺 Kiosk Display URL (no-scroll 3-column TV / projector layout)
+                  <input
+                    type="text"
+                    readOnly
+                    value={kioskUrl}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </label>
+                <div className="device-profile-actions">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={() => copyUrl(kioskUrl, 'Kiosk URL')}
+                  >
+                    Copy Kiosk URL
+                  </button>
+                  <a
+                    href={kioskUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="btn-secondary"
+                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                  >
+                    Open Kiosk View ↗
+                  </a>
+                </div>
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           <div>
             <h4 style={{ margin: '8px 0 6px' }}>
@@ -245,7 +280,8 @@ export function ShareLinkModal({
             )}
             <div className="social-list">
               {links.map((link) => {
-                const url = buildLocalShareUrl(link.token);
+                const fanUrl = buildLocalShareUrl(link.token);
+                const kioskUrl = buildLocalKioskShareUrl(link.token);
                 const statusLabel = link.revokedAt
                   ? 'Revoked'
                   : link.active
@@ -263,24 +299,43 @@ export function ShareLinkModal({
                         Expires {new Date(link.expiresAt).toLocaleString()}
                       </span>
                     </div>
-                    <input
-                      type="text"
-                      readOnly
-                      value={url}
-                      onFocus={(e) => e.currentTarget.select()}
-                    />
-                    <div className="device-profile-actions">
+                    <label className="field-label">
+                      Fan URL
+                      <input
+                        type="text"
+                        readOnly
+                        value={fanUrl}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                    </label>
+                    <label className="field-label">
+                      Kiosk URL
+                      <input
+                        type="text"
+                        readOnly
+                        value={kioskUrl}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                    </label>
+                    <div className="device-profile-actions" style={{ flexWrap: 'wrap' }}>
                       <button
                         type="button"
                         className="btn-secondary"
-                        onClick={() => copyUrl(link.token)}
+                        onClick={() => copyUrl(fanUrl, 'Public Fan URL')}
                       >
-                        Copy
+                        Copy Fan URL
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => copyUrl(kioskUrl, 'Kiosk URL')}
+                      >
+                        Copy Kiosk URL
                       </button>
                       {link.active && (
                         <>
                           <a
-                            href={url}
+                            href={fanUrl}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="btn-secondary"
@@ -290,7 +345,20 @@ export function ShareLinkModal({
                               alignItems: 'center',
                             }}
                           >
-                            Open ↗
+                            Fan ↗
+                          </a>
+                          <a
+                            href={kioskUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn-secondary"
+                            style={{
+                              textDecoration: 'none',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                            }}
+                          >
+                            Kiosk ↗
                           </a>
                           <button
                             type="button"

@@ -13,10 +13,12 @@ import {
   type SessionParticipantTrack,
 } from '@tracking/shared';
 import { connectPublicShareSocket, webApi } from '../api';
-import { SessionMap } from './SessionMap';
+import { SessionMap, type MapLocateRequest } from './SessionMap';
 
 interface PublicShareKioskPageProps {
   shareToken: string;
+  /** True when opened via the dedicated `/share/<token>/kiosk` URL */
+  isKiosk?: boolean;
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -88,7 +90,7 @@ function LeaderboardWidget({
           {entries.length === 0 ? (
             <tr>
               <td colSpan={3} className="kiosk-empty-row">
-                Awaiting participant telemetry...
+                Awaiting telemetry...
               </td>
             </tr>
           ) : (
@@ -109,7 +111,7 @@ function LeaderboardWidget({
                           trackColorMap[entry.userId] ?? TRACK_COLORS[0],
                       }}
                     />
-                    <span>
+                    <span className="kiosk-user-link-name">
                       {entry.isAnonymousTracker
                         ? `Tracker ${entry.trackerId ?? entry.displayName}`
                         : entry.displayName}
@@ -131,6 +133,7 @@ function LeaderboardWidget({
 
 export function PublicShareKioskPage({
   shareToken,
+  isKiosk = false,
 }: PublicShareKioskPageProps) {
   const [data, setData] = useState<PublicSessionShareResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -145,55 +148,68 @@ export function PublicShareKioskPage({
   const [layerMode, setLayerMode] = useState<MapLayerMode>('positions');
   const [layerInitialized, setLayerInitialized] = useState(false);
   const [followLive, setFollowLive] = useState(true);
-  const [kioskMode, setKioskMode] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  // Participant focus, single/multi-select track & heatmap selection, and Locate beacon
   const [selectedParticipantId, setSelectedParticipantId] = useState<string | null>(
     null,
   );
+  const [multiSelectTracks, setMultiSelectTracks] = useState(false);
+  const [selectedTrackUserIds, setSelectedTrackUserIds] = useState<string[]>([]);
   const [hoveredParticipantId, setHoveredParticipantId] = useState<string | null>(
     null,
   );
   const [userCardParticipantId, setUserCardParticipantId] = useState<string | null>(
     null,
   );
+  const [locateRequest, setLocateRequest] = useState<MapLocateRequest | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+
+  // Timeline replay scrollbar state (0..1000 normalized range)
+  const [sliderValue, setSliderValue] = useState(1000);
+  const [playing, setPlaying] = useState(false);
+  const [isLiveReplay, setIsLiveReplay] = useState(true);
 
   const socketRef = useRef<{ disconnect: () => void } | null>(null);
 
-  const fetchSnapshot = useCallback(async (isInitial = false) => {
-    if (isInitial) setLoading(true);
-    const res = await webApi.getPublicSharedSession(shareToken);
-    if (!res.ok) {
-      setErrorState({
-        message: res.error,
-        reason: res.reason,
-        expiresAt: res.expiresAt,
-        revokedAt: res.revokedAt,
-      });
-      setData(null);
+  const fetchSnapshot = useCallback(
+    async (isInitial = false) => {
+      if (isInitial) setLoading(true);
+      const res = await webApi.getPublicSharedSession(shareToken);
+      if (!res.ok) {
+        setErrorState({
+          message: res.error,
+          reason: res.reason,
+          expiresAt: res.expiresAt,
+          revokedAt: res.revokedAt,
+        });
+        setData(null);
+        setLoading(false);
+        return;
+      }
+      setErrorState(null);
+      setData(res.data);
+      setLastSyncedAt(res.data.serverTime);
       setLoading(false);
-      return;
-    }
-    setErrorState(null);
-    setData(res.data);
-    setLastSyncedAt(res.data.serverTime);
-    setLoading(false);
-  }, [shareToken]);
+    },
+    [shareToken],
+  );
 
   useEffect(() => {
     void fetchSnapshot(true);
   }, [fetchSnapshot]);
 
-  // Default layer mode: Live Positions for active events, Track replay for post-event scoreboards
+  // Default layer mode: Live Pins for active events, Track replay for ended events
   useEffect(() => {
     if (!data || layerInitialized) return;
     setLayerMode(data.session.status === 'active' ? 'positions' : 'track');
+    setIsLiveReplay(data.session.status === 'active');
+    setSliderValue(1000);
     setLayerInitialized(true);
   }, [data, layerInitialized]);
 
-  // Tick 1s clock for countdown timer & automatic expiration enforcement
+  // Tick 1s clock for countdown timer & growing live replay end bound
   useEffect(() => {
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
@@ -217,7 +233,6 @@ export function PublicShareKioskPage({
     : null;
   const isLocallyExpired = expiresAtMs !== null && nowMs >= expiresAtMs;
 
-  // Enforce local expiration screen immediately when timer hits 0
   useEffect(() => {
     if (isLocallyExpired && data && !errorState) {
       socketRef.current?.disconnect();
@@ -303,7 +318,7 @@ export function PublicShareKioskPage({
     };
   }, [shareToken, sessionId, errorState, data?.shareLink.expiresAt]);
 
-  // Periodic background sync (8s when active, 30s when ended) so MQTT-router points written directly to MongoDB always appear
+  // Background poll sync (8s active, 30s ended)
   useEffect(() => {
     if (!sessionId || errorState) return;
     const intervalMs = sessionStatus === 'active' ? 8_000 : 30_000;
@@ -344,6 +359,141 @@ export function PublicShareKioskPage({
       return a.displayName.localeCompare(b.displayName);
     });
   }, [leaderboard.participants]);
+
+  // Default single participant selection for Track & Heatmap layers
+  useEffect(() => {
+    if (orderedParticipants.length === 0) return;
+    const validIds = new Set(orderedParticipants.map((p) => p.userId));
+    setSelectedParticipantId((prev) =>
+      prev && validIds.has(prev) ? prev : orderedParticipants[0].userId,
+    );
+    setSelectedTrackUserIds((prev) => {
+      const filtered = prev.filter((id) => validIds.has(id));
+      if (filtered.length > 0) return filtered;
+      return [orderedParticipants[0].userId];
+    });
+  }, [orderedParticipants]);
+
+  // Timeline bounds across all participant samples
+  const isActive = data?.session.status === 'active';
+  const timeBounds = useMemo(() => {
+    let minMs = Infinity;
+    let maxMs = -Infinity;
+    for (const track of tracks) {
+      for (const s of track.samples) {
+        const ms = new Date(s.recordedAt).getTime();
+        if (Number.isFinite(ms)) {
+          if (ms < minMs) minMs = ms;
+          if (ms > maxMs) maxMs = ms;
+        }
+      }
+    }
+    if (!Number.isFinite(minMs) || !Number.isFinite(maxMs)) {
+      if (isActive && data?.session.startedAt) {
+        const startMs = new Date(data.session.startedAt).getTime();
+        if (Number.isFinite(startMs)) {
+          return { minMs: startMs, maxMs: Math.max(nowMs, startMs + 1000) };
+        }
+      }
+      return null;
+    }
+    if (isActive) {
+      maxMs = Math.max(maxMs, nowMs);
+    }
+    return { minMs, maxMs: Math.max(maxMs, minMs + 1000) };
+  }, [tracks, isActive, nowMs, data?.session.startedAt]);
+
+  const cursorTimestampMs = useMemo(() => {
+    if (!timeBounds) return null;
+    if (isActive && isLiveReplay) return timeBounds.maxMs;
+    return Math.round(
+      timeBounds.minMs +
+        (timeBounds.maxMs - timeBounds.minMs) * (sliderValue / 1000),
+    );
+  }, [timeBounds, isActive, isLiveReplay, sliderValue]);
+
+  // Auto-advance timeline while playing replay
+  useEffect(() => {
+    if (!playing) return;
+    const timer = window.setInterval(() => {
+      setSliderValue((prev) => {
+        if (prev >= 1000) {
+          setPlaying(false);
+          return 1000;
+        }
+        return Math.min(1000, prev + 12);
+      });
+    }, 150);
+    return () => window.clearInterval(timer);
+  }, [playing]);
+
+  // Keep slider pinned to 1000 while in live edge mode
+  useEffect(() => {
+    if (isActive && isLiveReplay) {
+      setSliderValue(1000);
+      setPlaying(false);
+    }
+  }, [isActive, isLiveReplay]);
+
+  // Visible tracks for SessionMap:
+  // - Live Pins ('positions') shows all players
+  // - Tracks & Heatmap default to single selected participant unless Multi-select is enabled
+  const visibleMapTracks = useMemo(() => {
+    if (layerMode === 'positions') return tracks;
+    const activeIds =
+      selectedTrackUserIds.length > 0
+        ? new Set(selectedTrackUserIds)
+        : selectedParticipantId
+          ? new Set([selectedParticipantId])
+          : tracks[0]
+            ? new Set([tracks[0].userId])
+            : new Set<string>();
+    return tracks.filter((t) => activeIds.has(t.userId));
+  }, [layerMode, tracks, selectedTrackUserIds, selectedParticipantId]);
+
+  const handleToggleMultiSelect = () => {
+    setMultiSelectTracks((prev) => {
+      const next = !prev;
+      if (!next) {
+        // Collapsing back to single-participant mode
+        const single =
+          selectedParticipantId ??
+          selectedTrackUserIds[0] ??
+          orderedParticipants[0]?.userId;
+        setSelectedTrackUserIds(single ? [single] : []);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleTrackMembership = (userId: string) => {
+    setSelectedParticipantId(userId);
+    if (!multiSelectTracks) {
+      setSelectedTrackUserIds([userId]);
+      return;
+    }
+    setSelectedTrackUserIds((prev) => {
+      if (prev.includes(userId)) {
+        // Keep at least 1 selected so track/heatmap never goes completely blank accidentally
+        return prev.length > 1 ? prev.filter((id) => id !== userId) : prev;
+      }
+      return [...prev, userId];
+    });
+  };
+
+  const handleLocateParticipant = (userId: string) => {
+    setSelectedParticipantId(userId);
+    if (layerMode === 'track' || layerMode === 'heatmap') {
+      if (multiSelectTracks) {
+        setSelectedTrackUserIds((prev) =>
+          prev.includes(userId) ? prev : [...prev, userId],
+        );
+      } else {
+        setSelectedTrackUserIds([userId]);
+      }
+    }
+    setLocateRequest({ userId, nonce: Date.now() });
+  };
 
   const activeUserCard = userCardParticipantId
     ? leaderboard.participants[userCardParticipantId] ?? null
@@ -402,13 +552,284 @@ export function PublicShareKioskPage({
     );
   }
 
-  const isActive = data.session.status === 'active';
   const isEnded = isSessionEnded(data.session.status);
   const msRemaining =
     expiresAtMs !== null ? Math.max(0, expiresAtMs - nowMs) : 0;
 
+  const mapSection = (
+    <section className="kiosk-map-column">
+      <div className="kiosk-map-card">
+        <SessionMap
+          sessionId={data.session.id}
+          tracks={visibleMapTracks}
+          allTracksForLocate={tracks}
+          trackColorMap={trackColorMap}
+          layerMode={layerMode}
+          cursorTimestampMs={isActive && isLiveReplay ? null : cursorTimestampMs}
+          isLiveMode={Boolean(isActive && isLiveReplay)}
+          followLive={followLive && Boolean(isActive && isLiveReplay)}
+          isActiveSession={Boolean(isActive)}
+          selectedParticipantId={selectedParticipantId}
+          hoveredParticipantId={hoveredParticipantId}
+          locateRequest={locateRequest}
+          onSelectParticipant={(uid) => {
+            setSelectedParticipantId(uid);
+          }}
+          onHoverParticipant={setHoveredParticipantId}
+        />
+
+        {(layerMode === 'track' || layerMode === 'heatmap') && (
+          <div className="kiosk-map-overlay-pill">
+            <span>
+              {layerMode === 'track' ? 'Trail' : 'Heatmap'}:{' '}
+              <strong>
+                {visibleMapTracks.length === 1
+                  ? visibleMapTracks[0].displayName
+                  : `${visibleMapTracks.length} players`}
+              </strong>
+            </span>
+          </div>
+        )}
+      </div>
+
+      {timeBounds && (
+        <div className="kiosk-replay-bar" role="region" aria-label="Event replay timeline">
+          <button
+            type="button"
+            className="btn-secondary btn-compact"
+            onClick={() => {
+              if (isActive && isLiveReplay) {
+                setIsLiveReplay(false);
+                setSliderValue(0);
+                setPlaying(true);
+                return;
+              }
+              if (sliderValue >= 1000) {
+                setSliderValue(0);
+              }
+              setIsLiveReplay(false);
+              setPlaying((p) => !p);
+            }}
+          >
+            {playing ? '⏸ Pause' : '▶ Replay'}
+          </button>
+
+          <input
+            type="range"
+            className="kiosk-replay-slider"
+            aria-label="Replay event timeline"
+            min={0}
+            max={1000}
+            value={isActive && isLiveReplay ? 1000 : sliderValue}
+            onChange={(e) => {
+              const nextVal = Number(e.target.value);
+              setPlaying(false);
+              setIsLiveReplay(false);
+              setSliderValue(nextVal);
+            }}
+          />
+
+          {isActive && (
+            <button
+              type="button"
+              className={`btn-compact ${isLiveReplay ? 'btn-live-active' : 'btn-secondary'}`}
+              title="Jump back to live positions"
+              onClick={() => {
+                setPlaying(false);
+                setIsLiveReplay(true);
+                setSliderValue(1000);
+              }}
+            >
+              {isLiveReplay ? '● Live' : 'Live'}
+            </button>
+          )}
+
+          <span className="kiosk-replay-time">
+            {isActive && isLiveReplay
+              ? 'LIVE'
+              : cursorTimestampMs
+                ? new Date(cursorTimestampMs).toLocaleTimeString()
+                : '--:--:--'}
+          </span>
+        </div>
+      )}
+    </section>
+  );
+
+  const participantsSection = (
+    <section className="kiosk-participants-card">
+      <header className="kiosk-widget-header">
+        <div>
+          <h3>👥 Participants ({orderedParticipants.length})</h3>
+          <div className="muted">
+            {layerMode === 'positions'
+              ? 'Locate pulses on map • Click name for card'
+              : multiSelectTracks
+                ? `Multi-select (${selectedTrackUserIds.length} shown)`
+                : 'Single track/heat view • Toggle multi-select'}
+          </div>
+        </div>
+
+        <div className="kiosk-multiselect-controls">
+          <label
+            className={`kiosk-multiselect-toggle ${multiSelectTracks ? 'active' : ''}`}
+            title="Enable multi-select to overlay multiple players' trails or heatmaps at once"
+          >
+            <input
+              type="checkbox"
+              checked={multiSelectTracks}
+              onChange={handleToggleMultiSelect}
+            />
+            <span>Multi-select</span>
+          </label>
+          {multiSelectTracks && orderedParticipants.length > 1 && (
+            <button
+              type="button"
+              className="btn-secondary btn-compact"
+              onClick={() => {
+                if (selectedTrackUserIds.length === orderedParticipants.length) {
+                  setSelectedTrackUserIds([orderedParticipants[0].userId]);
+                } else {
+                  setSelectedTrackUserIds(orderedParticipants.map((p) => p.userId));
+                }
+              }}
+            >
+              {selectedTrackUserIds.length === orderedParticipants.length
+                ? '1 Only'
+                : 'All'}
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className="kiosk-participants-list">
+        {orderedParticipants.length === 0 ? (
+          <div className="muted">No participants have joined yet.</div>
+        ) : (
+          orderedParticipants.map((p) => {
+            const color = trackColorMap[p.userId] ?? TRACK_COLORS[0];
+            const focused = selectedParticipantId === p.userId;
+            const inTrackSelection = selectedTrackUserIds.includes(p.userId);
+            return (
+              <div
+                key={p.userId}
+                className={`kiosk-participant-row ${focused ? 'focused' : ''} ${
+                  inTrackSelection && layerMode !== 'positions' ? 'track-selected' : ''
+                }`}
+                onMouseEnter={() => setHoveredParticipantId(p.userId)}
+                onMouseLeave={() => setHoveredParticipantId(null)}
+              >
+                {multiSelectTracks && (
+                  <input
+                    type="checkbox"
+                    className="kiosk-track-checkbox"
+                    checked={inTrackSelection}
+                    aria-label={`Include ${p.displayName} in trail and heatmap`}
+                    onChange={() => handleToggleTrackMembership(p.userId)}
+                  />
+                )}
+
+                <button
+                  type="button"
+                  className="kiosk-participant-identity"
+                  onClick={() => {
+                    handleToggleTrackMembership(p.userId);
+                    setUserCardParticipantId(p.userId);
+                  }}
+                >
+                  <span
+                    className="kiosk-avatar-dot"
+                    style={{ backgroundColor: color }}
+                  >
+                    {p.isAnonymousTracker
+                      ? 'TR'
+                      : getUserInitials(p.firstName, p.lastName)}
+                  </span>
+                  <span className="kiosk-participant-text">
+                    <strong>
+                      {p.isAnonymousTracker
+                        ? `Tracker ${p.trackerId ?? p.displayName}`
+                        : p.displayName}
+                    </strong>
+                    <small className="muted">
+                      {p.isHost
+                        ? 'Host'
+                        : p.isAnonymousTracker
+                          ? 'Tracker'
+                          : 'Player'}
+                      {p.latestSourceLabel ? ` • ${p.latestSourceLabel}` : ''}
+                    </small>
+                  </span>
+                </button>
+
+                <div className="kiosk-participant-right">
+                  <span className="kiosk-speed-chip">
+                    {p.currentSpeedMps.toFixed(1)} m/s
+                  </span>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    title={`Center map and pulse beacon on ${p.displayName}`}
+                    onClick={() => handleLocateParticipant(p.userId)}
+                  >
+                    Locate
+                  </button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+    </section>
+  );
+
+  const leaderboardsSection = (
+    <div className={isKiosk ? 'kiosk-charts-column' : 'fan-charts-grid'}>
+      <LeaderboardWidget
+        title="⚡ Fastest Sprint (3s)"
+        subtitle="Peak speed over 3s interval"
+        accentClass="accent-sprint"
+        metricHeader="m/s"
+        entries={leaderboard.fastestSprint3s}
+        trackColorMap={trackColorMap}
+        onSelectUserCard={(uid) => {
+          setSelectedParticipantId(uid);
+          setUserCardParticipantId(uid);
+        }}
+      />
+
+      <LeaderboardWidget
+        title="🏁 Longest Distance"
+        subtitle="Cumulative tracked distance"
+        accentClass="accent-distance"
+        metricHeader={
+          leaderboard.longestDistance[0]?.unit === 'km' ? 'km' : 'm'
+        }
+        entries={leaderboard.longestDistance}
+        trackColorMap={trackColorMap}
+        onSelectUserCard={(uid) => {
+          setSelectedParticipantId(uid);
+          setUserCardParticipantId(uid);
+        }}
+      />
+
+      <LeaderboardWidget
+        title="🔥 Fastest Pace"
+        subtitle="Moving average (idle excluded)"
+        accentClass="accent-pace"
+        metricHeader="m/s"
+        entries={leaderboard.fastestMovingPace}
+        trackColorMap={trackColorMap}
+        onSelectUserCard={(uid) => {
+          setSelectedParticipantId(uid);
+          setUserCardParticipantId(uid);
+        }}
+      />
+    </div>
+  );
+
   return (
-    <div className={`kiosk-shell ${kioskMode ? 'kiosk-mode-on' : ''}`}>
+    <div className={`kiosk-shell ${isKiosk ? 'kiosk-view-mode' : 'fan-view-mode'}`}>
       <header className="kiosk-topbar">
         <div className="kiosk-brand-block">
           <div className="kiosk-title-row">
@@ -422,6 +843,7 @@ export function PublicShareKioskPage({
                   ? '🏁 EVENT SCOREBOARD'
                   : '⏳ UPCOMING EVENT'}
             </span>
+            {isKiosk && <span className="kiosk-mode-tag">📺 KIOSK</span>}
           </div>
           <div className="kiosk-meta-row">
             <span className="kiosk-meta-chip">{data.session.activityType}</span>
@@ -441,10 +863,10 @@ export function PublicShareKioskPage({
             className="kiosk-expiry-pill"
             title={`Link expires at ${new Date(data.shareLink.expiresAt).toLocaleString()}`}
           >
-            ⏱ Expires in {formatCountdown(msRemaining)}
+            ⏱ {formatCountdown(msRemaining)}
           </span>
           <span className={wsConnected ? 'badge live' : 'badge'}>
-            {wsConnected ? '● STREAM LIVE' : '↻ SYNCING'}
+            {wsConnected ? '● LIVE' : '↻ SYNCING'}
           </span>
 
           <div className="kiosk-layer-group" role="group" aria-label="Map layer mode">
@@ -484,15 +906,6 @@ export function PublicShareKioskPage({
 
           <button
             type="button"
-            className={kioskMode ? 'btn-primary' : 'btn-secondary'}
-            onClick={() => setKioskMode((v) => !v)}
-            title="Optimize typography and spacing for TV / projector kiosk display"
-          >
-            {kioskMode ? 'Exit Kiosk' : '📺 Kiosk Layout'}
-          </button>
-
-          <button
-            type="button"
             className="btn-secondary"
             onClick={toggleFullscreen}
             title="Toggle browser full-screen mode"
@@ -502,156 +915,23 @@ export function PublicShareKioskPage({
         </div>
       </header>
 
-      <div className="kiosk-main-grid">
-        {/* Live Map Stage */}
-        <section className="kiosk-map-card">
-          <SessionMap
-            sessionId={data.session.id}
-            tracks={tracks}
-            trackColorMap={trackColorMap}
-            layerMode={layerMode}
-            cursorTimestampMs={null}
-            isLiveMode={isActive}
-            followLive={followLive}
-            isActiveSession={isActive}
-            selectedParticipantId={selectedParticipantId}
-            hoveredParticipantId={hoveredParticipantId}
-            onSelectParticipant={(uid) => {
-              setSelectedParticipantId(uid);
-              setUserCardParticipantId(uid);
-            }}
-            onHoverParticipant={setHoveredParticipantId}
-          />
-        </section>
-
-        {/* Right / Bottom Gamified Leaderboards + Participants */}
-        <aside className="kiosk-dashboard-panel">
-          <div className="kiosk-widgets-stack">
-            <LeaderboardWidget
-              title="⚡ Fastest Sprint (3s Interval)"
-              subtitle="Top peak speed over a 3-second interval"
-              accentClass="accent-sprint"
-              metricHeader="Speed (m/s)"
-              entries={leaderboard.fastestSprint3s}
-              trackColorMap={trackColorMap}
-              onSelectUserCard={(uid) => {
-                setSelectedParticipantId(uid);
-                setUserCardParticipantId(uid);
-              }}
-            />
-
-            <LeaderboardWidget
-              title="🏁 Longest Distance Travelled"
-              subtitle="Cumulative tracked distance during event"
-              accentClass="accent-distance"
-              metricHeader={
-                leaderboard.longestDistance[0]?.unit === 'km'
-                  ? 'Distance (km)'
-                  : 'Distance (m)'
-              }
-              entries={leaderboard.longestDistance}
-              trackColorMap={trackColorMap}
-              onSelectUserCard={(uid) => {
-                setSelectedParticipantId(uid);
-                setUserCardParticipantId(uid);
-              }}
-            />
-
-            <LeaderboardWidget
-              title="🔥 Fastest Pace (Moving)"
-              subtitle="Average active speed (idle periods excluded)"
-              accentClass="accent-pace"
-              metricHeader="Pace (m/s)"
-              entries={leaderboard.fastestMovingPace}
-              trackColorMap={trackColorMap}
-              onSelectUserCard={(uid) => {
-                setSelectedParticipantId(uid);
-                setUserCardParticipantId(uid);
-              }}
-            />
+      {isKiosk ? (
+        /* Kiosk URL (/share/<token>/kiosk): reactive 3-column zero-scroll layout (50% Map | 25% Participants | 25% Top Charts) */
+        <div className="kiosk-three-col-grid">
+          {mapSection}
+          {participantsSection}
+          {leaderboardsSection}
+        </div>
+      ) : (
+        /* Public Fan URL (/share/<token>): Map + Participants primary hero, Top Charts below (scrollable) */
+        <div className="fan-layout-body">
+          <div className="fan-hero-grid">
+            {mapSection}
+            {participantsSection}
           </div>
-
-          {/* Complete Participants Roster */}
-          <section className="kiosk-participants-card">
-            <header className="kiosk-widget-header">
-              <div>
-                <h3>👥 Participants ({orderedParticipants.length})</h3>
-                <div className="muted">
-                  Click any name for detailed user card &amp; map focus
-                </div>
-              </div>
-            </header>
-
-            <div className="kiosk-participants-list">
-              {orderedParticipants.length === 0 ? (
-                <div className="muted">No participants have joined yet.</div>
-              ) : (
-                orderedParticipants.map((p) => {
-                  const color = trackColorMap[p.userId] ?? TRACK_COLORS[0];
-                  const focused = selectedParticipantId === p.userId;
-                  return (
-                    <div
-                      key={p.userId}
-                      className={`kiosk-participant-row ${focused ? 'focused' : ''}`}
-                      onMouseEnter={() => setHoveredParticipantId(p.userId)}
-                      onMouseLeave={() => setHoveredParticipantId(null)}
-                    >
-                      <button
-                        type="button"
-                        className="kiosk-participant-identity"
-                        onClick={() => {
-                          setSelectedParticipantId(p.userId);
-                          setUserCardParticipantId(p.userId);
-                        }}
-                      >
-                        <span
-                          className="kiosk-avatar-dot"
-                          style={{ backgroundColor: color }}
-                        >
-                          {p.isAnonymousTracker
-                            ? 'TR'
-                            : getUserInitials(p.firstName, p.lastName)}
-                        </span>
-                        <span className="kiosk-participant-text">
-                          <strong>
-                            {p.isAnonymousTracker
-                              ? `Tracker ${p.trackerId ?? p.displayName}`
-                              : p.displayName}
-                          </strong>
-                          <small className="muted">
-                            {p.isHost
-                              ? 'Host'
-                              : p.isAnonymousTracker
-                                ? 'MQTT Tracker'
-                                : 'Participant'}
-                            {' • '}
-                            {p.sampleCount} pts
-                            {p.latestSourceLabel ? ` • ${p.latestSourceLabel}` : ''}
-                          </small>
-                        </span>
-                      </button>
-
-                      <div className="kiosk-participant-right">
-                        <span className="kiosk-speed-chip">
-                          {p.currentSpeedMps.toFixed(2)} m/s
-                        </span>
-                        <button
-                          type="button"
-                          className="btn-secondary btn-compact"
-                          title="Highlight on map"
-                          onClick={() => setSelectedParticipantId(p.userId)}
-                        >
-                          Locate
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          </section>
-        </aside>
-      </div>
+          {leaderboardsSection}
+        </div>
+      )}
 
       {/* User Information Card Modal */}
       {activeUserCard && (
@@ -785,11 +1065,11 @@ export function PublicShareKioskPage({
                 type="button"
                 className="btn-primary"
                 onClick={() => {
-                  setSelectedParticipantId(activeUserCard.userId);
+                  handleLocateParticipant(activeUserCard.userId);
                   setUserCardParticipantId(null);
                 }}
               >
-                Focus Participant on Map
+                Locate Participant on Map
               </button>
             </div>
           </div>

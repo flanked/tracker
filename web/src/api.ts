@@ -60,6 +60,10 @@ export function buildLocalShareUrl(shareToken: string): string {
   return `${window.location.origin}/share/${encodeURIComponent(shareToken)}`;
 }
 
+export function buildLocalKioskShareUrl(shareToken: string): string {
+  return `${window.location.origin}/share/${encodeURIComponent(shareToken)}/kiosk`;
+}
+
 export function buildDeviceWsUrl(): string {
   const configured = import.meta.env.VITE_WS_URL as string | undefined;
   if (configured) {

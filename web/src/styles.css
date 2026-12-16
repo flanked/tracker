@@ -2826,3 +2826,369 @@ button {
     grid-template-columns: 1fr;
   }
 }
+
+/* ============================================================================
+   Kiosk 3-Column Zero-Scroll Layout, Fan Spectator Layout, Replay & Locate Beacon
+   ============================================================================ */
+
+.kiosk-mode-tag {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: #7dd3fc;
+}
+
+/* Kiosk URL (/share/<token>/kiosk): reactive zero-scroll 3-column layout (50% | 25% | 25%) */
+.kiosk-shell.kiosk-view-mode {
+  height: 100dvh;
+  max-height: 100dvh;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-topbar {
+  padding: clamp(6px, 1vh, 11px) 16px;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-title-row h1 {
+  font-size: clamp(16px, 2.2vh, 22px);
+}
+
+.kiosk-three-col-grid {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 2fr 1fr 1fr;
+  gap: clamp(8px, 0.9vw, 14px);
+  padding: clamp(8px, 1vh, 14px);
+}
+
+.kiosk-map-column {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  gap: 8px;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-map-card {
+  flex: 1;
+  min-height: 0;
+}
+
+.kiosk-map-overlay-pill {
+  position: absolute;
+  bottom: 12px;
+  left: 12px;
+  z-index: 600;
+  background: rgba(2, 6, 23, 0.88);
+  border: 1px solid #334155;
+  border-radius: 999px;
+  padding: 4px 12px;
+  font-size: 12px;
+  color: #e2e8f0;
+  pointer-events: none;
+}
+
+/* Replay timeline scrollbar below map */
+.kiosk-replay-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  background: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+
+.kiosk-replay-slider {
+  flex: 1;
+  accent-color: #38bdf8;
+  cursor: pointer;
+  min-width: 80px;
+}
+
+.kiosk-replay-time {
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: #e2e8f0;
+  min-width: 68px;
+  text-align: right;
+}
+
+.btn-live-active {
+  background: #dc2626;
+  border: 1px solid #f87171;
+  color: #ffffff;
+  border-radius: 8px;
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+/* Kiosk Participants Column (1/4 width) */
+.kiosk-shell.kiosk-view-mode .kiosk-participants-card {
+  min-height: 0;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  padding: clamp(8px, 1vh, 12px);
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-participants-list {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+
+/* Kiosk Top Charts Column (1/4 width) — 3 equal rows sized to fit viewport without scroll */
+.kiosk-charts-column {
+  display: grid;
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: clamp(6px, 0.9vh, 10px);
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-widget {
+  min-height: 0;
+  overflow: hidden;
+  padding: clamp(7px, 0.9vh, 11px) clamp(9px, 0.8vw, 12px);
+  gap: clamp(3px, 0.5vh, 6px);
+  justify-content: space-between;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-widget-header h3 {
+  font-size: clamp(12px, 1.5vh, 15px);
+  line-height: 1.2;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-widget-header .muted {
+  font-size: clamp(10px, 1.15vh, 11px);
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-leaderboard-table {
+  font-size: clamp(11px, 1.35vh, 13px);
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-leaderboard-table th {
+  font-size: clamp(9px, 1.05vh, 10px);
+  padding: 2px 4px 4px;
+}
+
+.kiosk-shell.kiosk-view-mode .kiosk-leaderboard-table td {
+  padding: clamp(3px, 0.45vh, 6px) 4px;
+}
+
+.kiosk-user-link-name {
+  display: inline-block;
+  max-width: 130px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+}
+
+/* Multi-select toggle inside Participants header */
+.kiosk-multiselect-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.kiosk-multiselect-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  background: #020617;
+  border: 1px solid #334155;
+  color: #cbd5e1;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+  user-select: none;
+}
+
+.kiosk-multiselect-toggle.active {
+  border-color: #38bdf8;
+  background: rgba(56, 189, 248, 0.16);
+  color: #bae6fd;
+}
+
+.kiosk-multiselect-toggle input {
+  margin: 0;
+  accent-color: #38bdf8;
+}
+
+.kiosk-track-checkbox {
+  width: 15px;
+  height: 15px;
+  accent-color: #38bdf8;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.kiosk-participant-row.track-selected {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+/* Public Fan URL (/share/<token>): Map + Participants hero, Top Charts below (scrollable) */
+.kiosk-shell.fan-view-mode {
+  height: auto;
+  min-height: 100dvh;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.fan-layout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 14px 16px 28px;
+  max-width: 1640px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.fan-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 2.2fr) minmax(300px, 1fr);
+  gap: 14px;
+  align-items: stretch;
+}
+
+.fan-hero-grid .kiosk-map-card {
+  flex: 1;
+  min-height: clamp(380px, 60vh, 640px);
+}
+
+.fan-hero-grid .kiosk-participants-card {
+  min-height: 380px;
+  max-height: clamp(440px, 67vh, 700px);
+  overflow: hidden;
+}
+
+.fan-hero-grid .kiosk-participants-list {
+  flex: 1;
+  max-height: none;
+  overflow-y: auto;
+}
+
+.fan-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 1120px) {
+  .fan-hero-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .fan-hero-grid .kiosk-participants-card {
+    max-height: 360px;
+  }
+
+  .fan-charts-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Compact Hover Tooltip Card (name, source, speed) */
+.map-hover-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 130px;
+}
+
+.map-hover-name {
+  font-size: 13px;
+  line-height: 1.2;
+}
+
+.map-hover-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.map-hover-speed {
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  font-size: 12px;
+  color: #f8fafc;
+}
+
+/* Pulsing Circle Locate Beacon on Map */
+.locate-beacon-wrapper {
+  background: transparent;
+  border: none;
+  pointer-events: none;
+}
+
+.locate-beacon {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.locate-beacon-ring {
+  position: absolute;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 3px solid var(--beacon-color, #38bdf8);
+  box-shadow: 0 0 14px var(--beacon-color, #38bdf8);
+  opacity: 0.95;
+  animation: locate-beacon-pulse 1.35s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.locate-beacon-ring-delay {
+  animation-delay: 0.65s;
+}
+
+.locate-beacon-core {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--beacon-color, #38bdf8);
+  border: 2px solid #ffffff;
+  box-shadow: 0 0 12px rgba(255, 255, 255, 0.85);
+}
+
+@keyframes locate-beacon-pulse {
+  0% {
+    transform: scale(0.9);
+    opacity: 0.95;
+  }
+  70% {
+    transform: scale(3.2);
+    opacity: 0.25;
+  }
+  100% {
+    transform: scale(3.6);
+    opacity: 0;
+  }
+}

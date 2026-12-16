@@ -8,6 +8,7 @@ import {
   getPointSourceBadgeKind,
   getUserInitials,
   hasSampleLocalCoords,
+  haversineDistanceMeters,
   heatmapIntensityToColor,
   MAX_LIVE_POSITION_USERS,
   MAX_MAPPED_USERS,
@@ -19,9 +20,15 @@ import {
 
 export { TRACK_COLORS };
 
+export interface MapLocateRequest {
+  userId: string;
+  nonce: number;
+}
+
 interface SessionMapProps {
   sessionId?: string | null;
   tracks: SessionParticipantTrack[];
+  allTracksForLocate?: SessionParticipantTrack[];
   trackColorMap: Record<string, string>;
   layerMode: MapLayerMode;
   cursorTimestampMs: number | null;
@@ -30,6 +37,7 @@ interface SessionMapProps {
   isActiveSession: boolean;
   selectedParticipantId: string | null;
   hoveredParticipantId: string | null;
+  locateRequest?: MapLocateRequest | null;
   onSelectParticipant: (userId: string) => void;
   onHoverParticipant: (userId: string | null) => void;
 }
@@ -83,6 +91,65 @@ function sourceRingColor(sample: PositionHistorySample, fallback: string): strin
   if (kind === 'gps') return '#34d399';
   if (kind === 'ble') return '#38bdf8';
   return fallback;
+}
+
+function resolveSampleSpeedMps(
+  sample: PositionHistorySample,
+  geoSamples?: PositionHistorySample[],
+): number | null {
+  if (
+    typeof sample.speedMetersPerSec === 'number' &&
+    Number.isFinite(sample.speedMetersPerSec)
+  ) {
+    return Math.max(0, sample.speedMetersPerSec);
+  }
+  if (!geoSamples || geoSamples.length < 2 || !sample.location?.coordinates) {
+    return null;
+  }
+  const idx = geoSamples.findIndex((s) => s.id === sample.id);
+  const prevIdx = idx > 0 ? idx - 1 : idx === 0 ? 1 : -1;
+  if (prevIdx < 0 || prevIdx >= geoSamples.length) return null;
+  const other = geoSamples[prevIdx];
+  if (!other?.location?.coordinates) return null;
+  const dtSec =
+    Math.abs(
+      new Date(sample.recordedAt).getTime() - new Date(other.recordedAt).getTime(),
+    ) / 1000;
+  if (dtSec <= 0.05 || dtSec > 60) return null;
+  const dist = haversineDistanceMeters(
+    other.location.coordinates[1],
+    other.location.coordinates[0],
+    sample.location.coordinates[1],
+    sample.location.coordinates[0],
+  );
+  return Math.max(0, dist / dtSec);
+}
+
+/**
+ * Concise hover tooltip showing only participant name, signal source, and speed.
+ */
+function buildCompactHoverTooltipHtml(
+  title: string,
+  sample: PositionHistorySample,
+  geoSamples?: PositionHistorySample[],
+): string {
+  const hasLocal = hasSampleLocalCoords(sample);
+  const srcLabel = escapeHtml(
+    formatPointSourceLabel(sample.source, sample.sourceType, hasLocal),
+  );
+  const badgeKind = getPointSourceBadgeKind(
+    sample.source,
+    sample.sourceType,
+    hasLocal,
+  );
+  const speed = resolveSampleSpeedMps(sample, geoSamples);
+  const speedText = speed !== null ? `${speed.toFixed(2)} m/s` : '—';
+  return [
+    `<div class="map-hover-card">`,
+    `<div class="map-hover-name"><strong>${title}</strong></div>`,
+    `<div class="map-hover-row"><span class="point-source-badge source-${badgeKind}">${srcLabel}</span><span class="map-hover-speed">${speedText}</span></div>`,
+    `</div>`,
+  ].join('');
 }
 
 function buildPointTooltipHtml(
@@ -142,6 +209,7 @@ function buildPointTooltipHtml(
 export function SessionMap({
   sessionId,
   tracks,
+  allTracksForLocate,
   trackColorMap,
   layerMode,
   cursorTimestampMs,
@@ -150,12 +218,15 @@ export function SessionMap({
   isActiveSession,
   selectedParticipantId,
   hoveredParticipantId,
+  locateRequest = null,
   onSelectParticipant,
   onHoverParticipant,
 }: SessionMapProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const layerGroupRef = useRef<L.LayerGroup | null>(null);
+  const beaconGroupRef = useRef<L.LayerGroup | null>(null);
+  const beaconTimerRef = useRef<number | null>(null);
   const hasFitBoundsRef = useRef(false);
 
   // Local 3D (X/Y/Z) tracks for points that carry Cartesian coordinates without lat/lon
@@ -195,8 +266,10 @@ export function SessionMap({
     }).addTo(map);
 
     const group = L.layerGroup().addTo(map);
+    const beaconGroup = L.layerGroup().addTo(map);
     mapRef.current = map;
     layerGroupRef.current = group;
+    beaconGroupRef.current = beaconGroup;
 
     const resizeObserver =
       typeof ResizeObserver !== 'undefined'
@@ -207,10 +280,15 @@ export function SessionMap({
     resizeObserver?.observe(el);
 
     return () => {
+      if (beaconTimerRef.current !== null) {
+        window.clearTimeout(beaconTimerRef.current);
+        beaconTimerRef.current = null;
+      }
       resizeObserver?.disconnect();
       map.remove();
       mapRef.current = null;
       layerGroupRef.current = null;
+      beaconGroupRef.current = null;
     };
   }, []);
 
@@ -270,6 +348,11 @@ export function SessionMap({
           track.deviceName ??
             (track.sourceType ? formatSourceLabel(track.sourceType) : 'Pending GPS'),
         );
+        const hoverHtml = buildCompactHoverTooltipHtml(
+          fullNameSafe,
+          sample,
+          geoSamples,
+        );
         const detailHtml = buildPointTooltipHtml(fullNameSafe, sample, deviceText);
 
         const icon = L.divIcon({
@@ -283,7 +366,7 @@ export function SessionMap({
         });
 
         L.marker(latLng, { icon })
-          .bindTooltip(detailHtml)
+          .bindTooltip(hoverHtml, { direction: 'top', offset: [0, -14] })
           .bindPopup(detailHtml)
           .on('mouseover', () => onHoverParticipant(track.userId))
           .on('mouseout', () => onHoverParticipant(null))
@@ -373,6 +456,7 @@ export function SessionMap({
         const markerSamples = downsampleForMarkers(geoSamples, 160);
         for (const pt of markerSamples) {
           if (!pt.location?.coordinates) continue;
+          const ptHover = buildCompactHoverTooltipHtml(safeName, pt, geoSamples);
           const ptDetail = buildPointTooltipHtml(safeName, pt, deviceText);
           const ring = sourceRingColor(pt, color);
           L.circleMarker([pt.location.coordinates[1], pt.location.coordinates[0]], {
@@ -382,7 +466,7 @@ export function SessionMap({
             fillOpacity: 0.9,
             weight: 1.8,
           })
-            .bindTooltip(ptDetail)
+            .bindTooltip(ptHover, { direction: 'top', offset: [0, -6] })
             .bindPopup(ptDetail)
             .on('mouseover', () => onHoverParticipant(track.userId))
             .on('mouseout', () => onHoverParticipant(null))
@@ -391,6 +475,11 @@ export function SessionMap({
         }
 
         const startSample = geoSamples[0];
+        const startHover = buildCompactHoverTooltipHtml(
+          `${safeName} (Start)`,
+          startSample,
+          geoSamples,
+        );
         const startDetail = buildPointTooltipHtml(
           `${safeName} (Start)`,
           startSample,
@@ -403,7 +492,7 @@ export function SessionMap({
           fillOpacity: 1,
           weight: 2,
         })
-          .bindTooltip(startDetail)
+          .bindTooltip(startHover, { direction: 'top', offset: [0, -8] })
           .bindPopup(startDetail)
           .on('mouseover', () => onHoverParticipant(track.userId))
           .on('mouseout', () => onHoverParticipant(null))
@@ -424,6 +513,11 @@ export function SessionMap({
         ) {
           liveFollowTarget = latestLatLng;
         }
+        const liveHover = buildCompactHoverTooltipHtml(
+          safeName,
+          latest,
+          geoSamples,
+        );
         const liveDetail = buildPointTooltipHtml(
           `${safeName} (LIVE)`,
           latest,
@@ -437,7 +531,7 @@ export function SessionMap({
           fillOpacity: 0.95,
           weight: 3,
         })
-          .bindTooltip(liveDetail)
+          .bindTooltip(liveHover, { direction: 'top', offset: [0, -10] })
           .bindPopup(liveDetail)
           .on('mouseover', () => onHoverParticipant(track.userId))
           .on('mouseout', () => onHoverParticipant(null))
@@ -449,6 +543,11 @@ export function SessionMap({
       if (cursorTimestampMs !== null && geoSamples.length > 0) {
         const atTime = findSampleAtTimestamp(geoSamples, cursorTimestampMs);
         if (atTime?.location?.coordinates) {
+          const cursorHover = buildCompactHoverTooltipHtml(
+            safeName,
+            atTime,
+            geoSamples,
+          );
           const cursorDetail = buildPointTooltipHtml(
             `${safeName} @ ${new Date(atTime.recordedAt).toLocaleTimeString()}`,
             atTime,
@@ -464,7 +563,7 @@ export function SessionMap({
           L.marker([atTime.location.coordinates[1], atTime.location.coordinates[0]], {
             icon,
           })
-            .bindTooltip(cursorDetail)
+            .bindTooltip(cursorHover, { direction: 'top', offset: [0, -12] })
             .bindPopup(cursorDetail)
             .on('mouseover', () => onHoverParticipant(track.userId))
             .on('mouseout', () => onHoverParticipant(null))
@@ -494,6 +593,70 @@ export function SessionMap({
     onSelectParticipant,
     onHoverParticipant,
   ]);
+
+  // Triggered when the user clicks "Locate" on a participant: pans smoothly to them
+  // and pulses concentric beacon rings around their marker for visual lock-on.
+  useEffect(() => {
+    if (!locateRequest) return;
+    const map = mapRef.current;
+    const beaconGroup = beaconGroupRef.current;
+    if (!map || !beaconGroup) return;
+
+    const searchPool =
+      allTracksForLocate && allTracksForLocate.length > 0
+        ? allTracksForLocate
+        : tracks;
+    const track = searchPool.find((t) => t.userId === locateRequest.userId);
+    if (!track) return;
+
+    const geoSamples = track.samples.filter((s) => Boolean(s.location?.coordinates));
+    if (geoSamples.length === 0) return;
+
+    const targetSample =
+      isLiveMode || cursorTimestampMs === null
+        ? geoSamples[geoSamples.length - 1]
+        : findSampleAtTimestamp(geoSamples, cursorTimestampMs);
+    if (!targetSample?.location?.coordinates) return;
+
+    const latLng: L.LatLngExpression = [
+      targetSample.location.coordinates[1],
+      targetSample.location.coordinates[0],
+    ];
+    const color = trackColorMap[track.userId] ?? TRACK_COLORS[0];
+
+    beaconGroup.clearLayers();
+    if (beaconTimerRef.current !== null) {
+      window.clearTimeout(beaconTimerRef.current);
+      beaconTimerRef.current = null;
+    }
+
+    const beaconIcon = L.divIcon({
+      className: 'locate-beacon-wrapper',
+      html: `<div class="locate-beacon" style="--beacon-color:${color}">
+        <span class="locate-beacon-ring"></span>
+        <span class="locate-beacon-ring locate-beacon-ring-delay"></span>
+        <span class="locate-beacon-core"></span>
+      </div>`,
+      iconSize: [84, 84],
+      iconAnchor: [42, 42],
+    });
+
+    L.marker(latLng, {
+      icon: beaconIcon,
+      interactive: false,
+      zIndexOffset: 900,
+    }).addTo(beaconGroup);
+
+    map.flyTo(latLng, Math.max(map.getZoom(), 16), {
+      animate: true,
+      duration: 0.65,
+    });
+
+    beaconTimerRef.current = window.setTimeout(() => {
+      beaconGroup.clearLayers();
+      beaconTimerRef.current = null;
+    }, 4500);
+  }, [locateRequest]);
 
   return (
     <div className="leaflet-map-host">
