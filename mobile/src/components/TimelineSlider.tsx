@@ -1,11 +1,6 @@
-import React, { useRef, useState } from 'react';
-import {
-  PanResponder,
-  StyleSheet,
-  Text,
-  TouchableOpacity,
-  View,
-} from 'react-native';
+import React, { useRef } from 'react';
+import { StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import Slider from '@react-native-community/slider';
 
 interface TimelineSliderProps {
   value: number; // 0..1000
@@ -17,6 +12,14 @@ interface TimelineSliderProps {
   onPressLive?: () => void;
 }
 
+const SLIDER_MIN = 0;
+const SLIDER_MAX = 1000;
+
+function clampSliderValue(raw: number): number {
+  if (!Number.isFinite(raw)) return SLIDER_MIN;
+  return Math.min(SLIDER_MAX, Math.max(SLIDER_MIN, Math.round(raw)));
+}
+
 export function TimelineSlider({
   value,
   playing,
@@ -26,24 +29,24 @@ export function TimelineSlider({
   onTogglePlay,
   onPressLive,
 }: TimelineSliderProps) {
-  const [trackWidth, setTrackWidth] = useState(1);
-  const trackWidthRef = useRef(1);
+  const clampedValue = clampSliderValue(value);
+  // Keep the native SeekBar/UISlider free of async JS value-prop echo while the
+  // user is actively dragging, and only re-sync programmatically once released.
+  const isSlidingRef = useRef(false);
+  const lockedValueRef = useRef(clampedValue);
+  const lastEmittedRef = useRef(clampedValue);
 
-  const updateFromX = (x: number) => {
-    const ratio = Math.min(1, Math.max(0, x / Math.max(1, trackWidthRef.current)));
-    onChange(Math.round(ratio * 1000));
+  if (!isSlidingRef.current) {
+    lockedValueRef.current = clampedValue;
+  }
+
+  const emitChange = (raw: number) => {
+    const next = clampSliderValue(raw);
+    if (next !== lastEmittedRef.current || isLiveMode) {
+      lastEmittedRef.current = next;
+      onChange(next);
+    }
   };
-
-  const panResponder = useRef(
-    PanResponder.create({
-      onStartShouldSetPanResponder: () => true,
-      onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: (evt) => updateFromX(evt.nativeEvent.locationX),
-      onPanResponderMove: (evt) => updateFromX(evt.nativeEvent.locationX),
-    }),
-  ).current;
-
-  const progressPct = Math.min(100, Math.max(0, (value / 1000) * 100));
 
   return (
     <View style={styles.container}>
@@ -51,25 +54,32 @@ export function TimelineSlider({
         <Text style={styles.playText}>{playing ? 'Pause' : 'Play'}</Text>
       </TouchableOpacity>
 
-      <View
-        style={styles.trackArea}
-        onLayout={(e) => {
-          const w = e.nativeEvent.layout.width;
-          trackWidthRef.current = w;
-          setTrackWidth(w);
-        }}
-        {...panResponder.panHandlers}
-      >
-        <View style={styles.trackBg}>
-          <View style={[styles.trackFill, { width: `${progressPct}%` }]} />
-        </View>
-        <View
-          style={[
-            styles.thumb,
-            {
-              left: Math.max(0, Math.min(trackWidth - 18, (progressPct / 100) * trackWidth - 9)),
-            },
-          ]}
+      <View style={styles.sliderWrap}>
+        <Slider
+          accessibilityLabel="Timeline scrubber"
+          style={styles.slider}
+          minimumValue={SLIDER_MIN}
+          maximumValue={SLIDER_MAX}
+          step={1}
+          tapToSeek
+          value={lockedValueRef.current}
+          minimumTrackTintColor="#38bdf8"
+          maximumTrackTintColor="#334155"
+          thumbTintColor="#38bdf8"
+          onSlidingStart={(startVal) => {
+            isSlidingRef.current = true;
+            lockedValueRef.current = clampSliderValue(startVal);
+          }}
+          onValueChange={(nextVal) => {
+            emitChange(nextVal);
+          }}
+          onSlidingComplete={(finalVal) => {
+            const clamped = clampSliderValue(finalVal);
+            isSlidingRef.current = false;
+            lockedValueRef.current = clamped;
+            lastEmittedRef.current = clamped;
+            onChange(clamped);
+          }}
         />
       </View>
 
@@ -96,9 +106,9 @@ const styles = StyleSheet.create({
   container: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
     paddingHorizontal: 14,
-    paddingVertical: 10,
+    paddingVertical: 8,
     backgroundColor: '#0f172a',
     borderTopWidth: 1,
     borderTopColor: '#1e293b',
@@ -126,30 +136,14 @@ const styles = StyleSheet.create({
   },
   liveBtnText: { color: '#cbd5e1', fontSize: 11, fontWeight: '800' },
   liveBtnTextActive: { color: '#ffffff' },
-  trackArea: {
+  sliderWrap: {
     flex: 1,
-    height: 30,
     justifyContent: 'center',
-    position: 'relative',
+    height: 40,
   },
-  trackBg: {
-    height: 6,
-    borderRadius: 999,
-    backgroundColor: '#334155',
-    overflow: 'hidden',
-  },
-  trackFill: {
-    height: 6,
-    backgroundColor: '#38bdf8',
-  },
-  thumb: {
-    position: 'absolute',
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    backgroundColor: '#ffffff',
-    borderWidth: 3,
-    borderColor: '#38bdf8',
+  slider: {
+    width: '100%',
+    height: 40,
   },
   timeLabel: {
     color: '#e2e8f0',
