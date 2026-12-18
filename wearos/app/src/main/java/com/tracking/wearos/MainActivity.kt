@@ -124,6 +124,11 @@ fun WearTrackingApp(
 ) {
     val events by PhoneCompanionBridge.events.collectAsState()
     val phoneConnected by PhoneCompanionBridge.phoneConnected.collectAsState()
+    val phoneNodeName by PhoneCompanionBridge.phoneNodeName.collectAsState()
+    val lastSyncedAt by PhoneCompanionBridge.lastSyncedAt.collectAsState()
+    val syncedUserName by PhoneCompanionBridge.syncedUserName.collectAsState()
+    val syncStatusText by PhoneCompanionBridge.syncStatusText.collectAsState()
+    val syncInProgress by PhoneCompanionBridge.syncInProgress.collectAsState()
     val recState by TrackingService.uiState.collectAsState()
 
     var pendingStartEventId by remember { mutableStateOf<String?>(null) }
@@ -178,6 +183,11 @@ fun WearTrackingApp(
             EventFullWatchfacePager(
                 events = events,
                 phoneConnected = phoneConnected,
+                phoneNodeName = phoneNodeName,
+                lastSyncedAt = lastSyncedAt,
+                syncedUserName = syncedUserName,
+                syncStatusText = syncStatusText,
+                syncInProgress = syncInProgress,
                 onSelectEvent = { ev -> onSelectEvent(ev.id) },
                 onRequestSync = onRequestSync,
             )
@@ -189,14 +199,31 @@ fun WearTrackingApp(
 fun EventFullWatchfacePager(
     events: List<WatchEvent>,
     phoneConnected: Boolean,
+    phoneNodeName: String?,
+    lastSyncedAt: String?,
+    syncedUserName: String?,
+    syncStatusText: String,
+    syncInProgress: Boolean,
     onSelectEvent: (WatchEvent) -> Unit,
     onRequestSync: () -> Unit,
 ) {
     if (events.isEmpty()) {
+        val headline = when {
+            lastSyncedAt != null -> {
+                val who = syncedUserName?.let { " ($it)" } ?: ""
+                "Synced$who\nNo events yet"
+            }
+            phoneConnected -> "Connected to ${phoneNodeName ?: "Phone"}\nSyncing schedule..."
+            else -> "Waiting for Phone\ncompanion app..."
+        }
+        val headlineColor = when {
+            lastSyncedAt != null || phoneConnected -> EmeraldAccent
+            else -> AmberAccent
+        }
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(20.dp),
+                .padding(16.dp),
             verticalArrangement = Arrangement.Center,
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -204,22 +231,37 @@ fun EventFullWatchfacePager(
                 text = "Tracking Watch",
                 color = Color.White,
                 fontWeight = FontWeight.Bold,
-                fontSize = 15.sp,
+                fontSize = 14.sp,
             )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
-                text = if (phoneConnected) "Connected to Phone\nSyncing schedule..." else "Waiting for Phone\ncompanion app...",
-                color = if (phoneConnected) EmeraldAccent else AmberAccent,
+                text = headline,
+                color = headlineColor,
                 fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = syncStatusText,
+                color = SlateMuted,
+                fontSize = 9.sp,
+                textAlign = TextAlign.Center,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(8.dp))
             Button(
                 onClick = onRequestSync,
+                enabled = !syncInProgress,
                 colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
                 modifier = Modifier.height(34.dp),
             ) {
-                Text("Sync", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = if (syncInProgress) "Syncing..." else "Sync",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
             }
         }
         return

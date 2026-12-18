@@ -1,7 +1,12 @@
 package com.tracking.wearos
 
 import android.content.Context
+import android.net.Uri
 import android.util.Log
+import com.google.android.gms.wearable.DataClient
+import com.google.android.gms.wearable.DataEvent
+import com.google.android.gms.wearable.DataMapItem
+import com.google.android.gms.wearable.MessageClient
 import com.google.android.gms.wearable.Wearable
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -28,13 +33,17 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Companion Bluetooth bridge between the Wear OS watch app and the Android phone app:
- * 1. Primary: Google Play Services Wearable Data Layer over Bluetooth (physical Watch + Phone).
+ * 1. Primary: Google Play Services Wearable Data Layer over Bluetooth (physical Watch + Phone)
+ *    using MessageClient, DataClient (persisted schedule items), and live foreground listeners.
  * 2. Emulator Bluetooth Bridge fallback: TCP client to 127.0.0.1:5609 / 10.0.2.2:5609
  *    paired via `adb forward` / `adb reverse` to the emulated companion phone app.
  */
 object PhoneCompanionBridge {
     private const val TAG = "PhoneCompanionBridge"
     private const val BRIDGE_PORT = 5609
+    private const val PREFS_NAME = "tracking_wear_companion"
+    private const val KEY_LAST_SYNCED_AT = "last_synced_at"
+    private const val KEY_SYNCED_USER_NAME = "synced_user_name"
 
     const val PATH_SCHEDULE_REQUEST = "/tracking/schedule/request"
     const val PATH_SCHEDULE_SYNC = "/tracking/schedule/sync"
@@ -51,6 +60,21 @@ object PhoneCompanionBridge {
     private val _phoneConnected = MutableStateFlow(false)
     val phoneConnected: StateFlow<Boolean> = _phoneConnected
 
+    private val _phoneNodeName = MutableStateFlow<String?>(null)
+    val phoneNodeName: StateFlow<String?> = _phoneNodeName
+
+    private val _lastSyncedAt = MutableStateFlow<String?>(null)
+    val lastSyncedAt: StateFlow<String?> = _lastSyncedAt
+
+    private val _syncedUserName = MutableStateFlow<String?>(null)
+    val syncedUserName: StateFlow<String?> = _syncedUserName
+
+    private val _syncStatusText = MutableStateFlow("Checking companion link...")
+    val syncStatusText: StateFlow<String> = _syncStatusText
+
+    private val _syncInProgress = MutableStateFlow(false)
+    val syncInProgress: StateFlow<Boolean> = _syncInProgress
+
     private val _events = MutableStateFlow<List<WatchEvent>>(emptyList())
     val events: StateFlow<List<WatchEvent>> = _events
 
@@ -60,19 +84,63 @@ object PhoneCompanionBridge {
     private var bridgeWriter: BufferedWriter? = null
     @Volatile
     private var loopStarted = false
+    @Volatile
+    private var liveListenersRegistered = false
 
     private val pendingAcks = ConcurrentHashMap<String, CompletableDeferred<JSONObject>>()
     private var onReconnectedCallback: (() -> Unit)? = null
 
+    private val foregroundMessageListener = MessageClient.OnMessageReceivedListener { messageEvent ->
+        val payload = String(messageEvent.data, Charsets.UTF_8)
+        handleIncomingMessage(messageEvent.path, payload)
+    }
+
+    private val foregroundDataListener = DataClient.OnDataChangedListener { dataEvents ->
+        try {
+            for (event in dataEvents) {
+                if (event.type != DataEvent.TYPE_CHANGED) continue
+                val path = event.dataItem.uri.path ?: continue
+                if (path == PATH_SCHEDULE_SYNC) {
+                    val dataMap = DataMapItem.fromDataItem(event.dataItem).dataMap
+                    val payload = dataMap.getString("payload")
+                    if (!payload.isNullOrBlank()) {
+                        handleIncomingMessage(path, payload)
+                    }
+                }
+            }
+        } finally {
+            dataEvents.release()
+        }
+    }
+
     fun initialize(context: Context, onReconnected: (() -> Unit)? = null) {
-        appContext = context.applicationContext
+        val ctx = context.applicationContext
+        appContext = ctx
         if (db == null) {
-            db = TrackingDatabaseHelper(context.applicationContext)
+            db = TrackingDatabaseHelper(ctx)
         }
         if (onReconnected != null) {
             onReconnectedCallback = onReconnected
         }
+        val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (_lastSyncedAt.value == null) {
+            _lastSyncedAt.value = prefs.getString(KEY_LAST_SYNCED_AT, null)
+        }
+        if (_syncedUserName.value == null) {
+            _syncedUserName.value = prefs.getString(KEY_SYNCED_USER_NAME, null)
+        }
         _events.value = db!!.loadAllEventsChronological()
+
+        if (!liveListenersRegistered) {
+            liveListenersRegistered = true
+            runCatching {
+                Wearable.getMessageClient(ctx).addListener(foregroundMessageListener)
+                Wearable.getDataClient(ctx).addListener(foregroundDataListener)
+            }.onFailure {
+                liveListenersRegistered = false
+                Log.w(TAG, "Unable to register foreground Wearable listeners: ${it.message}")
+            }
+        }
 
         if (!loopStarted) {
             loopStarted = true
@@ -114,12 +182,16 @@ object PhoneCompanionBridge {
             val mqttWsUrl = root.optString("mqttWsUrl", "").takeIf { it.isNotBlank() }
             val authToken = root.optString("authToken", "").takeIf { it.isNotBlank() }
             val userObj = root.optJSONObject("user")
+            val displayName = userObj?.optString("displayName")?.takeIf { it.isNotBlank() }
+            val syncedAt = root.optString("syncedAt", "").takeIf { it.isNotBlank() }
+                ?: java.time.Instant.now().toString()
+
             database.saveCompanionConfig(
                 CompanionConfig(
                     backendBaseUrl = backendUrl,
                     authToken = authToken,
                     userId = userObj?.optString("id")?.takeIf { it.isNotBlank() },
-                    userDisplayName = userObj?.optString("displayName")?.takeIf { it.isNotBlank() },
+                    userDisplayName = displayName,
                     userEmail = userObj?.optString("email")?.takeIf { it.isNotBlank() },
                     mqttWsUrl = mqttWsUrl,
                 ),
@@ -145,11 +217,67 @@ object PhoneCompanionBridge {
             }
             database.replaceSyncedEvents(list)
             _events.value = database.loadAllEventsChronological()
+            _lastSyncedAt.value = syncedAt
+            _syncedUserName.value = displayName
+            _syncStatusText.value = if (list.isEmpty()) {
+                "Synced (${displayName ?: "signed in"}) • 0 events"
+            } else {
+                "Synced ${list.size} event${if (list.size == 1) "" else "s"}"
+            }
+            _syncInProgress.value = false
+
+            appContext?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                ?.edit()
+                ?.putString(KEY_LAST_SYNCED_AT, syncedAt)
+                ?.putString(KEY_SYNCED_USER_NAME, displayName)
+                ?.apply()
+
             Log.i(TAG, "Synced ${list.size} events from phone companion app")
         }.onFailure {
+            _syncInProgress.value = false
+            _syncStatusText.value = "Sync parse error: ${it.message ?: "invalid data"}"
             Log.w(TAG, "Failed parsing schedule sync: ${it.message}")
         }
     }
+
+    /**
+     * Reads any schedule previously persisted to Google Play Services Wearable DataClient
+     * by the phone companion app so the watch can sync immediately even if the phone app
+     * is currently closed or backgrounded.
+     */
+    private suspend fun pullPersistedScheduleFromDataClient(ctx: Context): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val dataClient = Wearable.getDataClient(ctx)
+                val items = runCatching {
+                    dataClient.getDataItems(Uri.parse("wear://*$PATH_SCHEDULE_SYNC")).await()
+                }.getOrElse {
+                    dataClient.dataItems.await()
+                }
+                var latestPayload: String? = null
+                var latestUpdatedAt = -1L
+                try {
+                    for (item in items) {
+                        if (item.uri.path != PATH_SCHEDULE_SYNC) continue
+                        val map = DataMapItem.fromDataItem(item).dataMap
+                        val payload = map.getString("payload")
+                        val updatedAt = map.getLong("updatedAt", 0L)
+                        if (!payload.isNullOrBlank() && updatedAt >= latestUpdatedAt) {
+                            latestUpdatedAt = updatedAt
+                            latestPayload = payload
+                        }
+                    }
+                } finally {
+                    items.release()
+                }
+                if (!latestPayload.isNullOrBlank()) {
+                    parseAndSaveSchedule(latestPayload)
+                    true
+                } else {
+                    false
+                }
+            }.getOrDefault(false)
+        }
 
     private fun startConnectionSupervisor() {
         scope.launch {
@@ -161,14 +289,17 @@ object PhoneCompanionBridge {
                 }
 
                 // 1. Check real Bluetooth Wearable Data Layer nodes first
-                val btNodes = runCatching {
+                val btNodesResult = runCatching {
                     Wearable.getNodeClient(ctx).connectedNodes.await()
-                }.getOrDefault(emptyList())
+                }
+                val btNodes = btNodesResult.getOrDefault(emptyList())
 
                 if (btNodes.isNotEmpty()) {
                     val wasDisconnected = !_phoneConnected.value
                     _phoneConnected.value = true
+                    _phoneNodeName.value = btNodes.firstOrNull()?.displayName ?: "Phone"
                     if (wasDisconnected) {
+                        pullPersistedScheduleFromDataClient(ctx)
                         requestScheduleFromPhone()
                         onReconnectedCallback?.invoke()
                     }
@@ -180,6 +311,7 @@ object PhoneCompanionBridge {
                 val activeSock = bridgeSocket
                 if (activeSock != null && activeSock.isConnected && !activeSock.isClosed) {
                     _phoneConnected.value = true
+                    _phoneNodeName.value = "Phone Emulator"
                     delay(3000)
                     continue
                 }
@@ -187,8 +319,17 @@ object PhoneCompanionBridge {
                 val connected = tryConnectEmulatorBridge()
                 _phoneConnected.value = connected
                 if (connected) {
+                    _phoneNodeName.value = "Phone Emulator"
                     requestScheduleFromPhone()
                     onReconnectedCallback?.invoke()
+                } else {
+                    _phoneNodeName.value = null
+                    val err = btNodesResult.exceptionOrNull()
+                    if (err != null) {
+                        _syncStatusText.value = "Wearable error: ${err.localizedMessage ?: "unavailable"}"
+                    } else if (_lastSyncedAt.value == null) {
+                        _syncStatusText.value = "No Wear node found.\nPair via Galaxy Wearable & sign in on phone."
+                    }
                 }
                 delay(3000)
             }
@@ -284,7 +425,32 @@ object PhoneCompanionBridge {
 
     fun requestScheduleFromPhone() {
         scope.launch {
-            sendMessageToPhone(PATH_SCHEDULE_REQUEST, "{}")
+            val ctx = appContext ?: return@launch
+            _syncInProgress.value = true
+            _syncStatusText.value = "Syncing with phone..."
+
+            // 1. Immediately check connected Wear nodes
+            val btNodes = runCatching {
+                Wearable.getNodeClient(ctx).connectedNodes.await()
+            }.getOrDefault(emptyList())
+            if (btNodes.isNotEmpty()) {
+                _phoneConnected.value = true
+                _phoneNodeName.value = btNodes.firstOrNull()?.displayName ?: "Phone"
+            }
+
+            // 2. Read any persisted schedule from Wearable DataClient first (works even if phone app is closed)
+            val pulledFromDataLayer = pullPersistedScheduleFromDataClient(ctx)
+
+            // 3. Also send a live request message to phone for the freshest schedule
+            val sent = sendMessageToPhone(PATH_SCHEDULE_REQUEST, "{}")
+            if (!pulledFromDataLayer) {
+                if (sent) {
+                    _syncStatusText.value = "Requested schedule from ${_phoneNodeName.value ?: "phone"}...\nOpen Tracking app on phone."
+                } else {
+                    _syncStatusText.value = "Phone not reachable.\nPair via Galaxy Wearable & open phone app."
+                }
+            }
+            _syncInProgress.value = false
         }
     }
 
