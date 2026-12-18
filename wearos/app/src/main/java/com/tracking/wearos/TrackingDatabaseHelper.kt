@@ -21,7 +21,7 @@ class TrackingDatabaseHelper(context: Context) :
 
     companion object {
         const val DB_NAME = "wear_tracking.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
 
         const val FLUSH_BATCH_SIZE = 1000
         const val MAX_CACHED_POINTS = 50_000
@@ -43,7 +43,9 @@ class TrackingDatabaseHelper(context: Context) :
                 scheduled_end_at TEXT,
                 started_at TEXT NOT NULL,
                 ended_at TEXT,
-                owner_display_name TEXT NOT NULL
+                owner_display_name TEXT NOT NULL,
+                owner_user_id TEXT,
+                is_host INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -80,10 +82,10 @@ class TrackingDatabaseHelper(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_POINTS")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_EVENTS")
-        db.execSQL("DROP TABLE IF EXISTS $TABLE_META")
-        onCreate(db)
+        if (oldVersion < 2) {
+            runCatching { db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN owner_user_id TEXT") }
+            runCatching { db.execSQL("ALTER TABLE $TABLE_EVENTS ADD COLUMN is_host INTEGER NOT NULL DEFAULT 0") }
+        }
     }
 
     // --- Companion Config & Cursor Metadata ---
@@ -184,6 +186,8 @@ class TrackingDatabaseHelper(context: Context) :
                     put("started_at", ev.startedAt)
                     put("ended_at", ev.endedAt)
                     put("owner_display_name", ev.ownerDisplayName)
+                    put("owner_user_id", ev.ownerUserId)
+                    put("is_host", if (ev.isHost) 1 else 0)
                 }
                 db.insertWithOnConflict(TABLE_EVENTS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
             }
@@ -205,6 +209,8 @@ class TrackingDatabaseHelper(context: Context) :
         val list = mutableListOf<WatchEvent>()
         readableDatabase.query(TABLE_EVENTS, null, null, null, null, null, null).use { c ->
             while (c.moveToNext()) {
+                val ownerIdIdx = c.getColumnIndex("owner_user_id")
+                val isHostIdx = c.getColumnIndex("is_host")
                 list.add(
                     WatchEvent(
                         id = c.getString(c.getColumnIndexOrThrow("id")),
@@ -216,6 +222,8 @@ class TrackingDatabaseHelper(context: Context) :
                         startedAt = c.getString(c.getColumnIndexOrThrow("started_at")),
                         endedAt = c.getString(c.getColumnIndexOrThrow("ended_at")),
                         ownerDisplayName = c.getString(c.getColumnIndexOrThrow("owner_display_name")),
+                        ownerUserId = if (ownerIdIdx >= 0 && !c.isNull(ownerIdIdx)) c.getString(ownerIdIdx) else null,
+                        isHost = isHostIdx >= 0 && c.getInt(isHostIdx) == 1,
                     ),
                 )
             }

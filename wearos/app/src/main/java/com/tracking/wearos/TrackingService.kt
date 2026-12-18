@@ -59,8 +59,10 @@ class TrackingService : Service(), SensorEventListener {
         const val ACTION_PAUSE = "com.tracking.wearos.PAUSE"
         const val ACTION_RESUME = "com.tracking.wearos.RESUME"
         const val ACTION_STOP = "com.tracking.wearos.STOP"
+        const val ACTION_END_EVENT = "com.tracking.wearos.END_EVENT"
         const val ACTION_RESYNC_ALL = "com.tracking.wearos.RESYNC_ALL"
         const val EXTRA_SESSION_ID = "session_id"
+        const val EXTRA_IS_HOST = "is_host"
 
         private const val CHANNEL_ID = "tracking_watch_channel"
         private const val NOTIFICATION_ID = 101
@@ -73,10 +75,11 @@ class TrackingService : Service(), SensorEventListener {
         private val _uiState = MutableStateFlow(RecordingUiState())
         val uiState: StateFlow<RecordingUiState> = _uiState
 
-        fun startEvent(context: Context, sessionId: String) {
+        fun startEvent(context: Context, sessionId: String, isHost: Boolean = false) {
             val intent = Intent(context, TrackingService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_SESSION_ID, sessionId)
+                putExtra(EXTRA_IS_HOST, isHost)
             }
             context.startForegroundService(intent)
         }
@@ -93,9 +96,18 @@ class TrackingService : Service(), SensorEventListener {
             })
         }
 
-        fun stopAndFinishEvent(context: Context) {
+        /** Stops tracking data capture for this watch only (does NOT end the event on the server). */
+        fun stopTracking(context: Context) {
             context.startService(Intent(context, TrackingService::class.java).apply {
                 action = ACTION_STOP
+            })
+        }
+
+        /** Host-only: ends the event on the backend (and stops local tracking if recording this event). */
+        fun endEventAsHost(context: Context, sessionId: String) {
+            context.startService(Intent(context, TrackingService::class.java).apply {
+                action = ACTION_END_EVENT
+                putExtra(EXTRA_SESSION_ID, sessionId)
             })
         }
 
@@ -188,11 +200,16 @@ class TrackingService : Service(), SensorEventListener {
         when (intent?.action) {
             ACTION_START -> {
                 val sid = intent.getStringExtra(EXTRA_SESSION_ID) ?: return START_NOT_STICKY
-                handleStart(sid)
+                val isHost = intent.getBooleanExtra(EXTRA_IS_HOST, false)
+                handleStart(sid, isHost)
             }
             ACTION_PAUSE -> handlePause()
             ACTION_RESUME -> handleResume()
-            ACTION_STOP -> handleStopAndFinish()
+            ACTION_STOP -> handleStopLocalTracking()
+            ACTION_END_EVENT -> {
+                val sid = intent.getStringExtra(EXTRA_SESSION_ID) ?: return START_NOT_STICKY
+                handleEndEventAsHost(sid)
+            }
             ACTION_RESYNC_ALL -> {
                 val sid = intent.getStringExtra(EXTRA_SESSION_ID)
                 scope.launch { handleResyncAll(sid) }
@@ -216,11 +233,13 @@ class TrackingService : Service(), SensorEventListener {
         return min(RETRY_MAX_MS, (RETRY_BASE_MS * exp).coerceAtLeast(RETRY_BASE_MS))
     }
 
-    private fun handleStart(sessionId: String) {
+    private fun handleStart(sessionId: String, isHost: Boolean) {
         val isNewSession = lastSessionId != sessionId
         db.prepareForNewEventStart(sessionId)
-        db.updateEventStatus(sessionId, "active")
-        PhoneCompanionBridge.reloadEventsFromDb()
+        if (isHost) {
+            db.updateEventStatus(sessionId, "active")
+            PhoneCompanionBridge.reloadEventsFromDb()
+        }
 
         activeSessionId = sessionId
         lastSessionId = sessionId
@@ -244,20 +263,27 @@ class TrackingService : Service(), SensorEventListener {
                     sqliteCachedCount = db.countTrackPoints(sessionId)
                 }
             }
-            updateUiSnapshot(phase = RecordingPhase.RECORDING, syncText = "Recording to FIFO")
+            updateUiSnapshot(
+                phase = RecordingPhase.RECORDING,
+                syncText = if (isHost) "Event started • Recording" else "Tracking active • Routing to server",
+            )
         }
 
         startForeground(NOTIFICATION_ID, createNotification("Recording (1 Hz GPS + 10 Hz Kalman)"))
         startSensors()
         startTimerLoop()
 
-        scope.launch {
-            val cfg = db.loadCompanionConfig()
-            val mode = resolveTransportMode()
-            if (mode == TransportMode.PHONE_BT_RELAY) {
-                PhoneCompanionBridge.relayStartSession(sessionId)
-            } else if (mode == TransportMode.MQTT_DIRECT) {
-                backendClient.startSession(cfg, sessionId)
+        // Only the host begins the session on the backend; non-host participants simply stream tracking data
+        // and let the server route points to the matching session.
+        if (isHost) {
+            scope.launch {
+                val cfg = db.loadCompanionConfig()
+                val mode = resolveTransportMode()
+                if (mode == TransportMode.PHONE_BT_RELAY) {
+                    PhoneCompanionBridge.relayStartSession(sessionId)
+                } else if (mode == TransportMode.MQTT_DIRECT) {
+                    backendClient.startSession(cfg, sessionId)
+                }
             }
         }
     }
@@ -290,7 +316,11 @@ class TrackingService : Service(), SensorEventListener {
         startTimerLoop()
     }
 
-    private fun handleStopAndFinish() {
+    /**
+     * Stops tracking data capture for THIS watch only.
+     * Does NOT end the session on the server; the user can resume tracking later or (if host) end the event separately.
+     */
+    private fun handleStopLocalTracking() {
         val sid = activeSessionId ?: _uiState.value.activeEventId ?: lastSessionId
         if (_uiState.value.phase == RecordingPhase.RECORDING) {
             accumulatedElapsedMs += (System.currentTimeMillis() - lastResumedAtMs).coerceAtLeast(0L)
@@ -306,34 +336,72 @@ class TrackingService : Service(), SensorEventListener {
             return
         }
 
-        val endedIso = Instant.now().toString()
-        db.updateEventStatus(sid, "finished", endedIso)
-        PhoneCompanionBridge.reloadEventsFromDb()
-
         scope.launch {
             // Flush all remaining buffered FIFO points to SQLite immediately on Stop
             flushUnflushedToSqlite(sid, flushRemainder = true)
             db.saveCursorState(sid, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
 
-            val cfg = db.loadCompanionConfig()
-            val mode = resolveTransportMode()
-            if (mode == TransportMode.PHONE_BT_RELAY) {
-                PhoneCompanionBridge.relayStopSession(sid)
-            } else if (mode == TransportMode.MQTT_DIRECT) {
-                backendClient.stopSession(cfg, sid)
-            }
-
             val pendingCount = queueMutex.withLock { pendingFifo.size }
             updateUiSnapshot(
                 phase = if (pendingCount > 0) RecordingPhase.SYNCING else RecordingPhase.SYNCED,
                 syncText = if (pendingCount > 0) {
-                    "Saved $sqliteCachedCount pts to SQLite • Syncing $pendingCount..."
+                    "Stopped tracking • Syncing $pendingCount pts..."
                 } else {
-                    "Synced ✓ ($sqliteCachedCount pts cached)"
+                    "Tracking stopped • $sqliteCachedCount pts cached"
                 },
             )
             triggerDrain()
             stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+    }
+
+    /**
+     * Host-only: ends the event on the server (and stops local tracking if this watch is recording it).
+     */
+    private fun handleEndEventAsHost(sessionId: String) {
+        val wasRecordingThis = activeSessionId == sessionId
+        if (wasRecordingThis) {
+            if (_uiState.value.phase == RecordingPhase.RECORDING) {
+                accumulatedElapsedMs += (System.currentTimeMillis() - lastResumedAtMs).coerceAtLeast(0L)
+            }
+            stopSensors()
+            timerJob?.cancel()
+            activeSessionId = null
+        }
+
+        val endedIso = Instant.now().toString()
+        db.updateEventStatus(sessionId, "finished", endedIso)
+        PhoneCompanionBridge.reloadEventsFromDb()
+
+        scope.launch {
+            if (wasRecordingThis) {
+                flushUnflushedToSqlite(sessionId, flushRemainder = true)
+                db.saveCursorState(sessionId, btAckedCursorMs, mqttAckedCursorMs, totalRecordedCount)
+            }
+
+            val cfg = db.loadCompanionConfig()
+            val mode = resolveTransportMode()
+            if (mode == TransportMode.PHONE_BT_RELAY) {
+                PhoneCompanionBridge.relayStopSession(sessionId)
+            } else if (mode == TransportMode.MQTT_DIRECT) {
+                backendClient.stopSession(cfg, sessionId)
+            }
+
+            if (wasRecordingThis) {
+                val pendingCount = queueMutex.withLock { pendingFifo.size }
+                updateUiSnapshot(
+                    phase = if (pendingCount > 0) RecordingPhase.SYNCING else RecordingPhase.SYNCED,
+                    syncText = if (pendingCount > 0) {
+                        "Event ended • Syncing $pendingCount pts..."
+                    } else {
+                        "Event ended • $sqliteCachedCount pts cached"
+                    },
+                )
+                triggerDrain()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                updateUiSnapshot(syncText = "Event ended by host")
+            }
         }
     }
 

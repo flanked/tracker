@@ -197,10 +197,17 @@ object PhoneCompanionBridge {
                 ),
             )
 
+            val currentUserId = userObj?.optString("id")?.takeIf { it.isNotBlank() }
             val arr = root.optJSONArray("events") ?: JSONArray()
             val list = ArrayList<WatchEvent>(arr.length())
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
+                val ownerUserId = o.optString("ownerUserId", "").takeIf { it.isNotBlank() }
+                val isHost = if (o.has("isHost")) {
+                    o.optBoolean("isHost", false)
+                } else {
+                    ownerUserId != null && currentUserId != null && ownerUserId == currentUserId
+                }
                 list.add(
                     WatchEvent(
                         id = o.getString("id"),
@@ -212,6 +219,8 @@ object PhoneCompanionBridge {
                         startedAt = o.optString("startedAt", ""),
                         endedAt = o.optString("endedAt", "").takeIf { it.isNotBlank() },
                         ownerDisplayName = o.optString("ownerDisplayName", "Host"),
+                        ownerUserId = ownerUserId,
+                        isHost = isHost,
                     ),
                 )
             }

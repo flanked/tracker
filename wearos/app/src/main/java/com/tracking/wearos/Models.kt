@@ -15,6 +15,8 @@ data class WatchEvent(
     val startedAt: String,
     val endedAt: String?,
     val ownerDisplayName: String,
+    val ownerUserId: String? = null,
+    val isHost: Boolean = false,
 ) {
     val sortTimestampMs: Long
         get() {

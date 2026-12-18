@@ -19,7 +19,9 @@ export interface WatchSchedulePayload {
     scheduledEndAt?: string;
     startedAt: string;
     endedAt?: string;
+    ownerUserId?: string;
     ownerDisplayName: string;
+    isHost?: boolean;
   }>;
   syncedAt: string;
 }
@@ -130,7 +132,9 @@ export async function syncScheduleToWearOsWatch(
       scheduledEndAt: s.scheduledEndAt,
       startedAt: s.startedAt,
       endedAt: s.endedAt,
+      ownerUserId: s.ownerUserId,
       ownerDisplayName: s.ownerDisplayName,
+      isHost: s.ownerUserId === user.id,
     })),
     syncedAt: new Date().toISOString(),
   };

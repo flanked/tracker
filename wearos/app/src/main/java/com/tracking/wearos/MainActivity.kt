@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Bundle
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -21,8 +22,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -39,9 +42,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.wear.compose.foundation.rememberSwipeToDismissBoxState
 import androidx.wear.compose.material.Button
 import androidx.wear.compose.material.ButtonDefaults
 import androidx.wear.compose.material.MaterialTheme
+import androidx.wear.compose.material.SwipeToDismissBox
 import androidx.wear.compose.material.Text
 import java.util.Locale
 
@@ -59,10 +64,11 @@ class MainActivity : ComponentActivity() {
                 WearTrackingApp(
                     selectedEventId = selectedEventIdState.value,
                     onSelectEvent = { selectedEventIdState.value = it },
-                    onStartEvent = { sid -> TrackingService.startEvent(this, sid) },
+                    onStartEvent = { sid, isHost -> TrackingService.startEvent(this, sid, isHost) },
                     onPauseEvent = { TrackingService.pauseEvent(this) },
                     onResumeEvent = { TrackingService.resumeEvent(this) },
-                    onStopAndFinish = { TrackingService.stopAndFinishEvent(this) },
+                    onStopTracking = { TrackingService.stopTracking(this) },
+                    onEndEventAsHost = { sid -> TrackingService.endEventAsHost(this, sid) },
                     onPushAllStored = { sid -> TrackingService.pushAllStoredData(this, sid) },
                     onRequestSync = { PhoneCompanionBridge.requestScheduleFromPhone() },
                 )
@@ -115,10 +121,11 @@ private val SlateMuted = Color(0xFF94A3B8)
 fun WearTrackingApp(
     selectedEventId: String?,
     onSelectEvent: (String?) -> Unit,
-    onStartEvent: (String) -> Unit,
+    onStartEvent: (String, Boolean) -> Unit,
     onPauseEvent: () -> Unit,
     onResumeEvent: () -> Unit,
-    onStopAndFinish: () -> Unit,
+    onStopTracking: () -> Unit,
+    onEndEventAsHost: (String) -> Unit,
     onPushAllStored: (String) -> Unit,
     onRequestSync: () -> Unit,
 ) {
@@ -131,22 +138,22 @@ fun WearTrackingApp(
     val syncInProgress by PhoneCompanionBridge.syncInProgress.collectAsState()
     val recState by TrackingService.uiState.collectAsState()
 
-    var pendingStartEventId by remember { mutableStateOf<String?>(null) }
+    var pendingStartEvent by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { grants ->
         val fine = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true
         val coarse = grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-        val sid = pendingStartEventId
-        pendingStartEventId = null
-        if ((fine || coarse) && sid != null) {
-            onStartEvent(sid)
+        val pending = pendingStartEvent
+        pendingStartEvent = null
+        if ((fine || coarse) && pending != null) {
+            onStartEvent(pending.first, pending.second)
         }
     }
 
-    val requestStartWithPerms: (String) -> Unit = { sid ->
-        pendingStartEventId = sid
+    val requestStartWithPerms: (WatchEvent) -> Unit = { ev ->
+        pendingStartEvent = ev.id to ev.isHost
         permissionLauncher.launch(
             arrayOf(
                 Manifest.permission.ACCESS_FINE_LOCATION,
@@ -155,8 +162,13 @@ fun WearTrackingApp(
         )
     }
 
-    val effectiveSelectedId = selectedEventId ?: recState.activeEventId
-    val selectedEvent = events.firstOrNull { it.id == effectiveSelectedId }
+    val selectedEvent = selectedEventId?.let { id -> events.firstOrNull { it.id == id } }
+
+    // Intercept system back / Wear OS right-swipe when viewing an event so it returns
+    // one level back to the event feed instead of dismissing the entire app.
+    BackHandler(enabled = selectedEvent != null) {
+        onSelectEvent(null)
+    }
 
     Box(
         modifier = Modifier
@@ -164,24 +176,45 @@ fun WearTrackingApp(
             .background(BgDark),
     ) {
         if (selectedEvent != null) {
-            EventDetailRecordingScreen(
-                event = selectedEvent,
-                recState = recState,
-                phoneConnected = phoneConnected,
-                onBack = {
-                    if (recState.phase != RecordingPhase.RECORDING && recState.phase != RecordingPhase.PAUSED) {
-                        onSelectEvent(null)
-                    }
-                },
-                onStart = { requestStartWithPerms(selectedEvent.id) },
-                onPause = onPauseEvent,
-                onResume = onResumeEvent,
-                onStopAndFinish = onStopAndFinish,
-                onPushAllStored = { onPushAllStored(selectedEvent.id) },
-            )
+            val dismissState = rememberSwipeToDismissBoxState()
+            SwipeToDismissBox(
+                state = dismissState,
+                onDismissed = { onSelectEvent(null) },
+                backgroundKey = "events_feed",
+                contentKey = selectedEvent.id,
+            ) { isBackground ->
+                if (isBackground) {
+                    EventFullWatchfacePager(
+                        events = events,
+                        recState = recState,
+                        phoneConnected = phoneConnected,
+                        phoneNodeName = phoneNodeName,
+                        lastSyncedAt = lastSyncedAt,
+                        syncedUserName = syncedUserName,
+                        syncStatusText = syncStatusText,
+                        syncInProgress = syncInProgress,
+                        onSelectEvent = { ev -> onSelectEvent(ev.id) },
+                        onRequestSync = onRequestSync,
+                    )
+                } else {
+                    EventDetailRecordingScreen(
+                        event = selectedEvent,
+                        recState = recState,
+                        phoneConnected = phoneConnected,
+                        onBack = { onSelectEvent(null) },
+                        onStart = { requestStartWithPerms(selectedEvent) },
+                        onPause = onPauseEvent,
+                        onResume = onResumeEvent,
+                        onStopTracking = onStopTracking,
+                        onEndEventAsHost = { onEndEventAsHost(selectedEvent.id) },
+                        onPushAllStored = { onPushAllStored(selectedEvent.id) },
+                    )
+                }
+            }
         } else {
             EventFullWatchfacePager(
                 events = events,
+                recState = recState,
                 phoneConnected = phoneConnected,
                 phoneNodeName = phoneNodeName,
                 lastSyncedAt = lastSyncedAt,
@@ -198,6 +231,7 @@ fun WearTrackingApp(
 @Composable
 fun EventFullWatchfacePager(
     events: List<WatchEvent>,
+    recState: RecordingUiState,
     phoneConnected: Boolean,
     phoneNodeName: String?,
     lastSyncedAt: String?,
@@ -296,11 +330,14 @@ fun EventFullWatchfacePager(
             modifier = Modifier.fillMaxSize(),
         ) { page ->
             val ev = events[page]
+            val isActivelyRecording = recState.activeEventId == ev.id &&
+                (recState.phase == RecordingPhase.RECORDING || recState.phase == RecordingPhase.PAUSED)
             FullWatchfaceEventCard(
                 event = ev,
                 index = page,
                 total = events.size,
                 phoneConnected = phoneConnected,
+                isActivelyRecording = isActivelyRecording,
                 onClick = { onSelectEvent(ev) },
             )
         }
@@ -313,14 +350,21 @@ private fun FullWatchfaceEventCard(
     index: Int,
     total: Int,
     phoneConnected: Boolean,
+    isActivelyRecording: Boolean = false,
     onClick: () -> Unit,
 ) {
-    val badgeColor = when (event.status) {
-        "scheduled" -> AmberAccent
-        "active" -> SkyAccent
-        "completed" -> EmeraldAccent
-        "finished" -> OrangeAccent
+    val badgeColor = when {
+        isActivelyRecording -> RedAccent
+        event.status == "scheduled" -> AmberAccent
+        event.status == "active" -> SkyAccent
+        event.status == "completed" -> EmeraldAccent
+        event.status == "finished" -> OrangeAccent
         else -> SlateMuted
+    }
+    val badgeText = when {
+        isActivelyRecording -> "● REC"
+        event.isHost -> "${event.statusBadgeLabel()} • HOST"
+        else -> event.statusBadgeLabel()
     }
 
     Column(
@@ -342,7 +386,7 @@ private fun FullWatchfaceEventCard(
                     .background(if (phoneConnected) EmeraldAccent else SlateMuted),
             )
             Text(
-                text = event.statusBadgeLabel(),
+                text = badgeText,
                 color = badgeColor,
                 fontSize = 10.sp,
                 fontWeight = FontWeight.ExtraBold,
@@ -417,16 +461,144 @@ fun EventDetailRecordingScreen(
     onStart: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onStopAndFinish: () -> Unit,
+    onStopTracking: () -> Unit,
+    onEndEventAsHost: () -> Unit,
     onPushAllStored: () -> Unit,
 ) {
     val isThisEvent = recState.activeEventId == event.id
     val phase = if (isThisEvent) recState.phase else RecordingPhase.IDLE
+    val scrollState = rememberScrollState()
+
+    val transportLabel = if (isThisEvent) {
+        recState.transportMode.label
+    } else if (phoneConnected) {
+        "BT Phone Ready"
+    } else {
+        "Standalone"
+    }
+    val roleSuffix = if (event.isHost) " • HOST" else ""
+
+    if (phase == RecordingPhase.IDLE) {
+        // Place Start button at the TOP, event info in the middle, and Back button at the BOTTOM
+        // so Start and Back are well separated on round watch screens.
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(BgDark)
+                .verticalScroll(scrollState)
+                .padding(horizontal = 18.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.SpaceBetween,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            // TOP: Primary Start action (visible for both host and non-host participants)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                if (!event.isEnded) {
+                    Button(
+                        onClick = onStart,
+                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF059669)),
+                        modifier = Modifier
+                            .fillMaxWidth(0.76f)
+                            .height(38.dp),
+                    ) {
+                        Text(
+                            text = if (event.isHost && event.status == "scheduled") "Start Event" else "Start",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                        )
+                    }
+                } else if (recState.sqliteCachedCount > 0 && recState.activeEventId == event.id) {
+                    Button(
+                        onClick = onPushAllStored,
+                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
+                        modifier = Modifier
+                            .fillMaxWidth(0.76f)
+                            .height(34.dp),
+                    ) {
+                        Text("Push Cached", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+
+            // MIDDLE: Event summary details (+ Host-only End Event button when active)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+            ) {
+                Text(
+                    text = event.locationName,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = "${event.activityType.uppercase(Locale.US)} • $transportLabel$roleSuffix",
+                    color = SkyAccent,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = "${event.formattedDate()} • ${event.formattedStartTime()}",
+                    color = Color(0xFFCBD5E1),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                )
+                Text(
+                    text = event.statusBadgeLabel(),
+                    color = when (event.status) {
+                        "completed" -> EmeraldAccent
+                        "active" -> SkyAccent
+                        "finished" -> OrangeAccent
+                        else -> AmberAccent
+                    },
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+
+                if (event.isHost && event.status == "active") {
+                    Spacer(Modifier.height(4.dp))
+                    Button(
+                        onClick = onEndEventAsHost,
+                        colors = ButtonDefaults.buttonColors(backgroundColor = RedAccent),
+                        modifier = Modifier
+                            .fillMaxWidth(0.68f)
+                            .height(30.dp),
+                    ) {
+                        Text("End Event", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                    }
+                }
+            }
+
+            // BOTTOM: Back to Events (well separated from Start at top)
+            Text(
+                text = "‹ Back to Events",
+                color = SlateMuted,
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+        return
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 14.dp, vertical = 12.dp),
+            .background(BgDark)
+            .verticalScroll(scrollState)
+            .padding(horizontal = 14.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.SpaceBetween,
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
@@ -440,18 +612,12 @@ fun EventDetailRecordingScreen(
                 overflow = TextOverflow.Ellipsis,
                 textAlign = TextAlign.Center,
             )
-            val transportLabel = if (isThisEvent) {
-                recState.transportMode.label
-            } else if (phoneConnected) {
-                "BT Phone Ready"
-            } else {
-                "Standalone"
-            }
             Text(
-                text = "${event.activityType.uppercase(Locale.US)} • $transportLabel",
+                text = "${event.activityType.uppercase(Locale.US)} • $transportLabel$roleSuffix",
                 color = SkyAccent,
                 fontSize = 9.sp,
                 fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
             )
         }
 
@@ -460,11 +626,12 @@ fun EventDetailRecordingScreen(
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(vertical = 4.dp),
                 ) {
                     Text(
                         text = formatTimer(recState.elapsedMs),
                         color = EmeraldAccent,
-                        fontSize = 24.sp,
+                        fontSize = 23.sp,
                         fontWeight = FontWeight.ExtraBold,
                     )
                     val speedMps = recState.currentSpeedMps
@@ -472,7 +639,7 @@ fun EventDetailRecordingScreen(
                     Text(
                         text = String.format(Locale.US, "%.1f m/s  •  %.1f km/h", speedMps, speedKmh),
                         color = Color.White,
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
@@ -482,22 +649,46 @@ fun EventDetailRecordingScreen(
                     )
                 }
 
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Button(
-                        onClick = onPause,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFB45309)),
-                        modifier = Modifier
-                            .fillMaxWidth(0.72f)
-                            .height(34.dp),
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Pause", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = onPause,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFB45309)),
+                            modifier = Modifier.size(width = 72.dp, height = 34.dp),
+                        ) {
+                            Text("Pause", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = onStopTracking,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFC2410C)),
+                            modifier = Modifier.size(width = 72.dp, height = 34.dp),
+                        ) {
+                            Text("Stop", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                        }
                     }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = "Side button: Pause",
-                        color = AmberAccent,
-                        fontSize = 9.sp,
-                    )
+                    if (event.isHost && !event.isEnded) {
+                        Button(
+                            onClick = onEndEventAsHost,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = RedAccent),
+                            modifier = Modifier
+                                .fillMaxWidth(0.72f)
+                                .height(30.dp),
+                        ) {
+                            Text("End Event", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    } else {
+                        Text(
+                            text = "Side button: Pause",
+                            color = AmberAccent,
+                            fontSize = 9.sp,
+                        )
+                    }
                 }
             }
 
@@ -505,6 +696,7 @@ fun EventDetailRecordingScreen(
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(2.dp),
+                    modifier = Modifier.padding(vertical = 4.dp),
                 ) {
                     Text(
                         text = "PAUSED",
@@ -525,23 +717,39 @@ fun EventDetailRecordingScreen(
                     )
                 }
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Button(
-                        onClick = onResume,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF059669)),
-                        modifier = Modifier.size(width = 74.dp, height = 36.dp),
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Resume", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Button(
+                            onClick = onResume,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF059669)),
+                            modifier = Modifier.size(width = 74.dp, height = 34.dp),
+                        ) {
+                            Text("Resume", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Button(
+                            onClick = onStopTracking,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFFC2410C)),
+                            modifier = Modifier.size(width = 74.dp, height = 34.dp),
+                        ) {
+                            Text("Stop", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                        }
                     }
-                    Button(
-                        onClick = onStopAndFinish,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = RedAccent),
-                        modifier = Modifier.size(width = 74.dp, height = 36.dp),
-                    ) {
-                        Text("Stop", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                    if (event.isHost && !event.isEnded) {
+                        Button(
+                            onClick = onEndEventAsHost,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = RedAccent),
+                            modifier = Modifier
+                                .fillMaxWidth(0.72f)
+                                .height(30.dp),
+                        ) {
+                            Text("End Event", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                        }
                     }
                 }
             }
@@ -565,120 +773,55 @@ fun EventDetailRecordingScreen(
             }
 
             RecordingPhase.SYNCED -> {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "SYNCED ✓",
-                        color = EmeraldAccent,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = recState.syncStatusText ?: "SQLite cached (${recState.sqliteCachedCount} pts)",
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 10.sp,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = onPushAllStored,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
-                        modifier = Modifier.size(width = 76.dp, height = 34.dp),
-                    ) {
-                        Text("Push All", fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Button(
-                        onClick = onBack,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF1E293B)),
-                        modifier = Modifier.size(width = 64.dp, height = 34.dp),
-                    ) {
-                        Text("Events", fontSize = 10.sp)
-                    }
-                }
-            }
-
-            RecordingPhase.PENDING_SYNC -> {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text(
-                        text = "STORED LOCALLY",
-                        color = OrangeAccent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = recState.syncStatusText ?: "SQLite cached (${recState.sqliteCachedCount} pts)",
-                        color = Color(0xFFCBD5E1),
-                        fontSize = 10.sp,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Button(
-                        onClick = onPushAllStored,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
-                        modifier = Modifier.size(width = 76.dp, height = 34.dp),
-                    ) {
-                        Text("Push All", fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Button(
-                        onClick = onBack,
-                        colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF1E293B)),
-                        modifier = Modifier.size(width = 64.dp, height = 34.dp),
-                    ) {
-                        Text("Back", fontSize = 10.sp)
-                    }
-                }
-            }
-
-            RecordingPhase.IDLE -> {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.padding(vertical = 4.dp),
                 ) {
                     Text(
-                        text = event.formattedDate(),
-                        color = SlateMuted,
-                        fontSize = 11.sp,
-                    )
-                    Text(
-                        text = "Start: ${event.formattedStartTime()}",
-                        color = Color.White,
-                        fontSize = 15.sp,
+                        text = "SYNCED ✓",
+                        color = EmeraldAccent,
+                        fontSize = 13.sp,
                         fontWeight = FontWeight.ExtraBold,
                     )
                     Text(
-                        text = event.statusBadgeLabel(),
-                        color = if (event.status == "completed") EmeraldAccent else AmberAccent,
+                        text = recState.syncStatusText ?: "SQLite cached (${recState.sqliteCachedCount} pts)",
+                        color = Color(0xFFCBD5E1),
                         fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
                     )
                 }
-
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    if (event.status != "completed") {
-                        Button(
-                            onClick = onStart,
-                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF059669)),
-                            modifier = Modifier
-                                .fillMaxWidth(0.75f)
-                                .height(38.dp),
-                        ) {
-                            Text("Start", fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!event.isEnded) {
+                            Button(
+                                onClick = onStart,
+                                colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF059669)),
+                                modifier = Modifier.size(width = 72.dp, height = 32.dp),
+                            ) {
+                                Text("Start", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
                         }
-                    } else if (recState.sqliteCachedCount > 0 && recState.activeEventId == event.id) {
                         Button(
                             onClick = onPushAllStored,
                             colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
-                            modifier = Modifier
-                                .fillMaxWidth(0.75f)
-                                .height(34.dp),
+                            modifier = Modifier.size(width = 74.dp, height = 32.dp),
                         ) {
-                            Text("Push Cached", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            Text("Push All", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (event.isHost && !event.isEnded) {
+                        Button(
+                            onClick = onEndEventAsHost,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = RedAccent),
+                            modifier = Modifier
+                                .fillMaxWidth(0.72f)
+                                .height(30.dp),
+                        ) {
+                            Text("End Event", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
                         }
                     }
                     Text(
@@ -691,6 +834,71 @@ fun EventDetailRecordingScreen(
                     )
                 }
             }
+
+            RecordingPhase.PENDING_SYNC -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier.padding(vertical = 4.dp),
+                ) {
+                    Text(
+                        text = "STORED LOCALLY",
+                        color = OrangeAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    )
+                    Text(
+                        text = recState.syncStatusText ?: "SQLite cached (${recState.sqliteCachedCount} pts)",
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 10.sp,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (!event.isEnded) {
+                            Button(
+                                onClick = onStart,
+                                colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF059669)),
+                                modifier = Modifier.size(width = 72.dp, height = 32.dp),
+                            ) {
+                                Text("Start", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Button(
+                            onClick = onPushAllStored,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = Color(0xFF0284C7)),
+                            modifier = Modifier.size(width = 74.dp, height = 32.dp),
+                        ) {
+                            Text("Push All", fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    if (event.isHost && !event.isEnded) {
+                        Button(
+                            onClick = onEndEventAsHost,
+                            colors = ButtonDefaults.buttonColors(backgroundColor = RedAccent),
+                            modifier = Modifier
+                                .fillMaxWidth(0.72f)
+                                .height(30.dp),
+                        ) {
+                            Text("End Event", fontSize = 10.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
+                    Text(
+                        text = "‹ Back to Events",
+                        color = SlateMuted,
+                        fontSize = 10.sp,
+                        modifier = Modifier
+                            .clickable(onClick = onBack)
+                            .padding(vertical = 2.dp),
+                    )
+                }
+            }
+
+            RecordingPhase.IDLE -> Unit
         }
     }
 }
