@@ -14,6 +14,14 @@ import type {
   SessionShareLinkDocument,
 } from '../db/mongo.js';
 
+function normalizeShareAccessMode(
+  raw?: ShareLinkAccessMode | string,
+): 'fan' | 'kiosk' | 'scoreboard' {
+  if (raw === 'kiosk') return 'kiosk';
+  if (raw === 'scoreboard') return 'scoreboard';
+  return 'fan';
+}
+
 function toSessionShareLink(
   doc: SessionShareLinkDocument,
   publicWebUrl: string,
@@ -21,9 +29,13 @@ function toSessionShareLink(
 ): SessionShareLink {
   const baseUrl = publicWebUrl.replace(/\/$/, '');
   const active = !doc.revokedAt && doc.expiresAt.getTime() > nowMs;
-  const accessMode: ShareLinkAccessMode =
-    doc.accessMode === 'scoreboard' ? 'scoreboard' : 'spectator';
-  const suffix = accessMode === 'scoreboard' ? '/scoreboard' : '';
+  const accessMode = normalizeShareAccessMode(doc.accessMode);
+  const suffix =
+    accessMode === 'scoreboard'
+      ? '/scoreboard'
+      : accessMode === 'kiosk'
+        ? '/kiosk'
+        : '';
   return {
     id: doc._id?.toHexString() ?? '',
     sessionId: doc.sessionId,
@@ -76,7 +88,7 @@ export class ShareLinkService {
     sessionId: string,
     actor: UserProfile,
     rawExpiresInMinutes?: number,
-    accessMode: ShareLinkAccessMode = 'spectator',
+    accessMode: ShareLinkAccessMode = 'fan',
   ): Promise<SessionShareLink> {
     await this.requireCreatorOrSuperuser(sessionId, actor);
 
@@ -98,8 +110,7 @@ export class ShareLinkService {
     const now = new Date();
     const expiresAt = new Date(now.getTime() + parsed * 60_000);
     const token = crypto.randomBytes(18).toString('base64url');
-    const normalizedMode: ShareLinkAccessMode =
-      accessMode === 'scoreboard' ? 'scoreboard' : 'spectator';
+    const normalizedMode = normalizeShareAccessMode(accessMode);
 
     const doc: SessionShareLinkDocument = {
       sessionId,
@@ -158,6 +169,34 @@ export class ShareLinkService {
       this.publicWebUrl,
       revokedAt.getTime(),
     );
+  }
+
+  /**
+   * Permanently deletes an expired or revoked share link from MongoDB.
+   */
+  async deleteShareLink(
+    sessionId: string,
+    linkId: string,
+    actor: UserProfile,
+  ): Promise<{ deleted: boolean; linkId: string }> {
+    await this.requireCreatorOrSuperuser(sessionId, actor);
+    if (!ObjectId.isValid(linkId)) {
+      throw new Error('Invalid share link ID.');
+    }
+    const _id = new ObjectId(linkId);
+    const existing = await this.mongo.collections.sessionShareLinks.findOne({
+      _id,
+      sessionId,
+    });
+    if (!existing) {
+      throw new Error('Share link not found.');
+    }
+    const isActive = !existing.revokedAt && existing.expiresAt.getTime() > Date.now();
+    if (isActive) {
+      throw new Error('Revoke this active share link before deleting it.');
+    }
+    await this.mongo.collections.sessionShareLinks.deleteOne({ _id, sessionId });
+    return { deleted: true, linkId };
   }
 
   async resolveActiveShareLink(token: string): Promise<ShareLinkResolution> {

@@ -1895,7 +1895,7 @@ export const MAX_SHARE_LINK_EXPIRY_MINUTES = 10080; // 7 days
 export const SPRINT_INTERVAL_SECONDS = 3;
 export const MOVING_SPEED_THRESHOLD_MPS = 0.5;
 
-export type ShareLinkAccessMode = 'spectator' | 'scoreboard';
+export type ShareLinkAccessMode = 'fan' | 'kiosk' | 'scoreboard' | 'spectator';
 
 export type ScoreboardSportKind = 'team' | 'racing';
 export type ScoreboardTeamSide = 'home' | 'away';
@@ -2169,7 +2169,7 @@ export interface SessionShareLink {
 export interface CreateSessionShareLinkRequest {
   /** Duration in minutes until link expires (defaults to 120 = 2 hours). */
   expiresInMinutes?: number;
-  /** 'spectator' (read-only Fan/Kiosk) or 'scoreboard' (private collaborative scoreboard). */
+  /** 'fan' (scrollable map/roster), 'kiosk' (zero-scroll 3-col), or 'scoreboard' (private collaborative). */
   accessMode?: ShareLinkAccessMode;
 }
 

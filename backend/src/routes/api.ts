@@ -1513,7 +1513,7 @@ export function registerApiRoutes(
     const parsed = z
       .object({
         expiresInMinutes: z.number().min(5).max(10080).optional(),
-        accessMode: z.enum(['spectator', 'scoreboard']).optional(),
+        accessMode: z.enum(['fan', 'kiosk', 'scoreboard', 'spectator']).optional(),
       })
       .safeParse(request.body ?? {});
     if (!parsed.success) {
@@ -1527,7 +1527,7 @@ export function registerApiRoutes(
         sessionId,
         user,
         parsed.data.expiresInMinutes,
-        parsed.data.accessMode ?? 'spectator',
+        parsed.data.accessMode ?? 'fan',
       );
       return reply.code(201).send({ shareLink });
     } catch (err) {
@@ -1566,11 +1566,17 @@ export function registerApiRoutes(
       sessionId: string;
       linkId: string;
     };
+    const query = request.query as { permanent?: string };
     try {
+      if (query.permanent === 'true' || query.permanent === '1') {
+        const result = await shareLinks.deleteShareLink(sessionId, linkId, user);
+        return result;
+      }
       const shareLink = await shareLinks.revokeShareLink(sessionId, linkId, user);
       return { shareLink };
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Unable to revoke share link';
+      const msg =
+        err instanceof Error ? err.message : 'Unable to update share link';
       const code = msg.toLowerCase().includes('not found')
         ? 404
         : msg.toLowerCase().includes('forbidden')

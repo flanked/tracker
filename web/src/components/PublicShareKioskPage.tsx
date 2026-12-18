@@ -16,11 +16,10 @@ import {
 import { connectPublicShareSocket, webApi } from '../api';
 import { SessionMap, type MapLocateRequest } from './SessionMap';
 import { ScorebugWidget } from './ScorebugWidget';
+import { PrivateScoreboardPage } from './PrivateScoreboardPage';
 
 interface PublicShareKioskPageProps {
   shareToken: string;
-  /** True when opened via the dedicated `/share/<token>/kiosk` URL */
-  isKiosk?: boolean;
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -135,7 +134,6 @@ function LeaderboardWidget({
 
 export function PublicShareKioskPage({
   shareToken,
-  isKiosk = false,
 }: PublicShareKioskPageProps) {
   const [data, setData] = useState<PublicSessionShareResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -580,6 +578,12 @@ export function PublicShareKioskPage({
     );
   }
 
+  if (data.shareLink.accessMode === 'scoreboard') {
+    return <PrivateScoreboardPage shareToken={shareToken} />;
+  }
+
+  // Strictly honor the generated link's own mode ('kiosk' vs 'fan') with no view toggle.
+  const effectiveIsKiosk = data.shareLink.accessMode === 'kiosk';
   const isEnded = isSessionEnded(data.session.status);
   const msRemaining =
     expiresAtMs !== null ? Math.max(0, expiresAtMs - nowMs) : 0;
@@ -812,7 +816,7 @@ export function PublicShareKioskPage({
   );
 
   const leaderboardsSection = (
-    <div className={isKiosk ? 'kiosk-charts-column' : 'fan-charts-grid'}>
+    <div className={effectiveIsKiosk ? 'kiosk-charts-column' : 'fan-charts-grid'}>
       <LeaderboardWidget
         title="⚡ Fastest Sprint (3s)"
         subtitle="Peak speed over 3s interval"
@@ -857,7 +861,7 @@ export function PublicShareKioskPage({
   );
 
   return (
-    <div className={`kiosk-shell ${isKiosk ? 'kiosk-view-mode' : 'fan-view-mode'}`}>
+    <div className={`kiosk-shell ${effectiveIsKiosk ? 'kiosk-view-mode' : 'fan-view-mode'}`}>
       <header className="kiosk-topbar">
         <div className="kiosk-brand-block">
           <div className="kiosk-title-row">
@@ -871,7 +875,7 @@ export function PublicShareKioskPage({
                   ? '🏁 EVENT SCOREBOARD'
                   : '⏳ UPCOMING EVENT'}
             </span>
-            {isKiosk && <span className="kiosk-mode-tag">📺 KIOSK</span>}
+            {effectiveIsKiosk && <span className="kiosk-mode-tag">📺 KIOSK</span>}
             <ScorebugWidget
               scoreboard={data.session.scoreboard}
               participantNames={participantNames}
@@ -947,15 +951,15 @@ export function PublicShareKioskPage({
         </div>
       </header>
 
-      {isKiosk ? (
-        /* Kiosk URL (/share/<token>/kiosk): reactive 3-column zero-scroll layout (50% Map | 25% Participants | 25% Top Charts) */
+      {effectiveIsKiosk ? (
+        /* Kiosk link: reactive 3-column zero-scroll layout (50% Map | 25% Participants | 25% Top Charts) */
         <div className="kiosk-three-col-grid">
           {mapSection}
           {participantsSection}
           {leaderboardsSection}
         </div>
       ) : (
-        /* Public Fan URL (/share/<token>): Map + Participants primary hero, Top Charts below (scrollable) */
+        /* Public Fan link: Map + Participants primary hero, Top Charts below (scrollable) */
         <div className="fan-layout-body">
           <div className="fan-hero-grid">
             {mapSection}

@@ -631,7 +631,7 @@ export const webApi = {
     token: string,
     sessionId: string,
     expiresInMinutes?: number,
-    accessMode: ShareLinkAccessMode = 'spectator',
+    accessMode: ShareLinkAccessMode = 'fan',
   ): Promise<{ shareLink: SessionShareLink }> {
     return requestJson<{ shareLink: SessionShareLink }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links`,
@@ -664,6 +664,18 @@ export const webApi = {
   ): Promise<{ shareLink: SessionShareLink }> {
     return requestJson<{ shareLink: SessionShareLink }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links/${encodeURIComponent(linkId)}`,
+      { method: 'DELETE' },
+      token,
+    );
+  },
+
+  deleteSessionShareLink(
+    token: string,
+    sessionId: string,
+    linkId: string,
+  ): Promise<{ deleted: boolean; linkId: string }> {
+    return requestJson<{ deleted: boolean; linkId: string }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/share-links/${encodeURIComponent(linkId)}?permanent=true`,
       { method: 'DELETE' },
       token,
     );

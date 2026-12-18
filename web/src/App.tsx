@@ -118,12 +118,7 @@ export function App() {
     if (shareRoute.mode === 'scoreboard') {
       return <PrivateScoreboardPage shareToken={shareRoute.shareToken} />;
     }
-    return (
-      <PublicShareKioskPage
-        shareToken={shareRoute.shareToken}
-        isKiosk={shareRoute.mode === 'kiosk'}
-      />
-    );
+    return <PublicShareKioskPage shareToken={shareRoute.shareToken} />;
   }
   return <PortalApp />;
 }

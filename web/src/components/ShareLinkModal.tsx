@@ -28,6 +28,46 @@ const EXPIRY_PRESETS: ReadonlyArray<{ label: string; minutes: number }> = [
   { label: '7 days', minutes: 10080 },
 ];
 
+function resolveLinkUrl(link: SessionShareLink): string {
+  if (link.accessMode === 'scoreboard') {
+    return buildLocalScoreboardShareUrl(link.token);
+  }
+  if (link.accessMode === 'kiosk') {
+    return buildLocalKioskShareUrl(link.token);
+  }
+  return buildLocalShareUrl(link.token);
+}
+
+function getLinkModeMeta(mode: ShareLinkAccessMode): {
+  badge: string;
+  label: string;
+  description: string;
+  pillClass: string;
+} {
+  if (mode === 'kiosk') {
+    return {
+      badge: '📺 Kiosk Display',
+      label: 'Kiosk Display URL',
+      description: 'Reactive zero-scroll 3-column TV / tablet / projector display (read-only).',
+      pillClass: 'active',
+    };
+  }
+  if (mode === 'scoreboard') {
+    return {
+      badge: '🏆 Private Scoreboard',
+      label: 'Private Scoreboard URL',
+      description: 'No login required • Collaborative sport scoreboard & log editor.',
+      pillClass: 'upcoming',
+    };
+  }
+  return {
+    badge: '👥 Fan View',
+    label: 'Public Fan URL',
+    description: 'Scrollable map & participants view with top charts below (read-only).',
+    pillClass: '',
+  };
+}
+
 export function ShareLinkModal({
   token,
   session,
@@ -39,7 +79,7 @@ export function ShareLinkModal({
   const [expiryPreset, setExpiryPreset] = useState<string>(
     String(DEFAULT_SHARE_LINK_EXPIRY_MINUTES),
   );
-  const [accessMode, setAccessMode] = useState<ShareLinkAccessMode>('spectator');
+  const [accessMode, setAccessMode] = useState<'fan' | 'kiosk' | 'scoreboard'>('fan');
   const [customMinutes, setCustomMinutes] = useState<string>('120');
   const [latestLink, setLatestLink] = useState<SessionShareLink | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -85,15 +125,9 @@ export function ShareLinkModal({
       );
       setLatestLink(res.shareLink);
       setLinks((prev) => [res.shareLink, ...prev]);
-      const url =
-        res.shareLink.accessMode === 'scoreboard'
-          ? buildLocalScoreboardShareUrl(res.shareLink.token)
-          : buildLocalShareUrl(res.shareLink.token);
-      setFeedback(
-        res.shareLink.accessMode === 'scoreboard'
-          ? `Generated private Collaborative Scoreboard link (${mins} min expiry).`
-          : `Generated public & Kiosk share links (${mins} min expiry).`,
-      );
+      const url = resolveLinkUrl(res.shareLink);
+      const meta = getLinkModeMeta(res.shareLink.accessMode);
+      setFeedback(`Generated ${meta.badge} link (${mins} min expiry).`);
       try {
         await navigator.clipboard.writeText(url);
       } catch {
@@ -130,12 +164,39 @@ export function ShareLinkModal({
     }
   };
 
+  const handleDelete = async (linkId: string) => {
+    setBusy(true);
+    setError(null);
+    setFeedback(null);
+    try {
+      await webApi.deleteSessionShareLink(token, session.id, linkId);
+      setLinks((prev) => prev.filter((l) => l.id !== linkId));
+      if (latestLink?.id === linkId) {
+        setLatestLink(null);
+      }
+      setFeedback('Expired/revoked share link deleted.');
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Unable to delete share link',
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const copyUrl = (url: string, label: string) => {
     void navigator.clipboard.writeText(url).then(
       () => setFeedback(`Copied ${label}: ${url}`),
       () => setFeedback(`${label} ready: ${url}`),
     );
   };
+
+  const generateButtonLabel =
+    accessMode === 'kiosk'
+      ? '+ Generate Kiosk Link'
+      : accessMode === 'scoreboard'
+        ? '+ Generate Scoreboard Link'
+        : '+ Generate Fan Link';
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -145,10 +206,11 @@ export function ShareLinkModal({
       >
         <div className="sidebar-header">
           <div>
-            <h2>📺 Public Live &amp; Scoreboard Share Link</h2>
+            <h2>📺 Share Links</h2>
             <div className="muted">
-              {session.locationName} • Accessible by anyone with the link (no login
-              required). Ideal for full-screen tablets, TVs, and projectors.
+              {session.locationName} • Generate separate expiring links for Fan
+              spectators, zero-scroll Kiosk displays, or private Scoreboard
+              collaborators.
             </div>
           </div>
           <button type="button" className="btn-secondary" onClick={onClose}>
@@ -162,22 +224,34 @@ export function ShareLinkModal({
 
           <div className="device-profile-card">
             <strong>Generate New Expiring Share Link</strong>
-            <div className="share-mode-picker" role="radiogroup" aria-label="Share link type">
+            <div
+              className="share-mode-picker share-mode-picker-3"
+              role="radiogroup"
+              aria-label="Share link type"
+            >
               <button
                 type="button"
-                className={`share-mode-btn ${accessMode === 'spectator' ? 'active' : ''}`}
-                onClick={() => setAccessMode('spectator')}
+                className={`share-mode-btn ${accessMode === 'fan' ? 'active' : ''}`}
+                onClick={() => setAccessMode('fan')}
               >
-                <strong>📺 Public Fan &amp; Kiosk</strong>
-                <small className="muted">Read-only map, roster &amp; top charts</small>
+                <strong>👥 Fan View</strong>
+                <small className="muted">Map &amp; roster focus, charts below</small>
+              </button>
+              <button
+                type="button"
+                className={`share-mode-btn ${accessMode === 'kiosk' ? 'active' : ''}`}
+                onClick={() => setAccessMode('kiosk')}
+              >
+                <strong>📺 Kiosk Display</strong>
+                <small className="muted">No-scroll 3-col TV / projector</small>
               </button>
               <button
                 type="button"
                 className={`share-mode-btn ${accessMode === 'scoreboard' ? 'active' : ''}`}
                 onClick={() => setAccessMode('scoreboard')}
               >
-                <strong>🏆 Private Scoreboard</strong>
-                <small className="muted">No login • Collaborative score &amp; log editor</small>
+                <strong>🏆 Scoreboard</strong>
+                <small className="muted">Private collaborative editor</small>
               </button>
             </div>
 
@@ -216,11 +290,7 @@ export function ShareLinkModal({
                     disabled={busy}
                     onClick={() => void handleGenerate()}
                   >
-                    {busy
-                      ? 'Generating...'
-                      : accessMode === 'scoreboard'
-                        ? '+ Generate Scoreboard Link'
-                        : '+ Generate Public Share Link'}
+                    {busy ? 'Generating...' : generateButtonLabel}
                   </button>
                 </div>
               )}
@@ -234,122 +304,49 @@ export function ShareLinkModal({
                   disabled={busy}
                   onClick={() => void handleGenerate()}
                 >
-                  {busy
-                    ? 'Generating...'
-                    : accessMode === 'scoreboard'
-                      ? '+ Generate Scoreboard Link'
-                      : '+ Generate Public Share Link'}
+                  {busy ? 'Generating...' : generateButtonLabel}
                 </button>
               </div>
             )}
           </div>
 
           {latestLink && latestLink.active && (() => {
-            if (latestLink.accessMode === 'scoreboard') {
-              const sbUrl = buildLocalScoreboardShareUrl(latestLink.token);
-              return (
-                <div className="dat-reveal-box">
-                  <strong>🏆 Private Collaborative Scoreboard Link Ready</strong>
-                  <span className="muted">
-                    Anyone with this private link can collaborate on maintaining the score
-                    (no login required). Expires{' '}
-                    {new Date(latestLink.expiresAt).toLocaleString()} (
-                    {latestLink.expiresInMinutes} min).
-                  </span>
-                  <input
-                    type="text"
-                    readOnly
-                    value={sbUrl}
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
-                  <div className="device-profile-actions">
-                    <button
-                      type="button"
-                      className="btn-primary"
-                      onClick={() => copyUrl(sbUrl, 'Private Scoreboard URL')}
-                    >
-                      Copy Scoreboard URL
-                    </button>
-                    <a
-                      href={sbUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn-secondary"
-                      style={{
-                        textDecoration: 'none',
-                        display: 'inline-flex',
-                        alignItems: 'center',
-                      }}
-                    >
-                      Open Scoreboard ↗
-                    </a>
-                  </div>
-                </div>
-              );
-            }
-            const fanUrl = buildLocalShareUrl(latestLink.token);
-            const kioskUrl = buildLocalKioskShareUrl(latestLink.token);
+            const url = resolveLinkUrl(latestLink);
+            const meta = getLinkModeMeta(latestLink.accessMode);
             return (
               <div className="dat-reveal-box">
-                <strong>Share Links Ready</strong>
+                <strong>{meta.badge} Link Ready</strong>
                 <span className="muted">
-                  Expires {new Date(latestLink.expiresAt).toLocaleString()} (
-                  {latestLink.expiresInMinutes} min)
+                  {meta.description} Expires{' '}
+                  {new Date(latestLink.expiresAt).toLocaleString()} (
+                  {latestLink.expiresInMinutes} min).
                 </span>
-
-                <label className="field-label" style={{ marginTop: 4 }}>
-                  Public Fan / Spectator URL (map &amp; players focus, scrollable charts below)
-                  <input
-                    type="text"
-                    readOnly
-                    value={fanUrl}
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
-                </label>
+                <input
+                  type="text"
+                  readOnly
+                  value={url}
+                  onFocus={(e) => e.currentTarget.select()}
+                />
                 <div className="device-profile-actions">
                   <button
                     type="button"
                     className="btn-primary"
-                    onClick={() => copyUrl(fanUrl, 'Public Fan URL')}
+                    onClick={() => copyUrl(url, meta.label)}
                   >
-                    Copy Fan URL
+                    Copy URL
                   </button>
                   <a
-                    href={fanUrl}
+                    href={url}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="btn-secondary"
-                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
+                    style={{
+                      textDecoration: 'none',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                    }}
                   >
-                    Open Fan View ↗
-                  </a>
-                </div>
-
-                <label className="field-label" style={{ marginTop: 8 }}>
-                  📺 Kiosk Display URL (no-scroll 3-column TV / projector layout)
-                  <input
-                    type="text"
-                    readOnly
-                    value={kioskUrl}
-                    onFocus={(e) => e.currentTarget.select()}
-                  />
-                </label>
-                <div className="device-profile-actions">
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => copyUrl(kioskUrl, 'Kiosk URL')}
-                  >
-                    Copy Kiosk URL
-                  </button>
-                  <a
-                    href={kioskUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="btn-secondary"
-                    style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center' }}
-                  >
-                    Open Kiosk View ↗
+                    Open ↗
                   </a>
                 </div>
               </div>
@@ -363,15 +360,13 @@ export function ShareLinkModal({
             {loading && <div className="muted">Loading share links...</div>}
             {!loading && links.length === 0 && (
               <div className="muted">
-                No public share links generated yet for this event.
+                No share links generated yet for this event.
               </div>
             )}
             <div className="social-list">
               {links.map((link) => {
-                const isScoreboard = link.accessMode === 'scoreboard';
-                const fanUrl = buildLocalShareUrl(link.token);
-                const kioskUrl = buildLocalKioskShareUrl(link.token);
-                const sbUrl = buildLocalScoreboardShareUrl(link.token);
+                const url = resolveLinkUrl(link);
+                const meta = getLinkModeMeta(link.accessMode);
                 const statusLabel = link.revokedAt
                   ? 'Revoked'
                   : link.active
@@ -380,146 +375,78 @@ export function ShareLinkModal({
                 return (
                   <div key={link.id} className="device-profile-card">
                     <div className="session-card-top">
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span
                           className={`pill ${link.active ? 'active' : 'stopped'}`}
                         >
                           {statusLabel}
                         </span>
-                        <span
-                          className={`pill ${isScoreboard ? 'upcoming' : ''}`}
-                        >
-                          {isScoreboard
-                            ? '🏆 Private Scoreboard'
-                            : '📺 Fan & Kiosk'}
+                        <span className={`pill ${meta.pillClass}`}>
+                          {meta.badge}
                         </span>
                       </div>
                       <span className="muted">
                         Expires {new Date(link.expiresAt).toLocaleString()}
                       </span>
                     </div>
-                    {isScoreboard ? (
-                      <>
-                        <label className="field-label">
-                          Private Scoreboard URL (Editable)
-                          <input
-                            type="text"
-                            readOnly
-                            value={sbUrl}
-                            onFocus={(e) => e.currentTarget.select()}
-                          />
-                        </label>
-                        <div className="device-profile-actions" style={{ flexWrap: 'wrap' }}>
+
+                    <label className="field-label">
+                      {meta.label}
+                      <input
+                        type="text"
+                        readOnly
+                        value={url}
+                        onFocus={(e) => e.currentTarget.select()}
+                      />
+                    </label>
+
+                    <div
+                      className="device-profile-actions"
+                      style={{ flexWrap: 'wrap' }}
+                    >
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        onClick={() => copyUrl(url, meta.label)}
+                      >
+                        Copy URL
+                      </button>
+                      {link.active ? (
+                        <>
+                          <a
+                            href={url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="btn-secondary"
+                            style={{
+                              textDecoration: 'none',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                            }}
+                          >
+                            Open ↗
+                          </a>
                           <button
                             type="button"
-                            className="btn-secondary"
-                            onClick={() => copyUrl(sbUrl, 'Private Scoreboard URL')}
+                            className="btn-danger-outline"
+                            disabled={busy}
+                            onClick={() => void handleRevoke(link.id)}
                           >
-                            Copy Scoreboard URL
+                            Revoke
                           </button>
-                          {link.active && (
-                            <>
-                              <a
-                                href={sbUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="btn-secondary"
-                                style={{
-                                  textDecoration: 'none',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                }}
-                              >
-                                Open Scoreboard ↗
-                              </a>
-                              <button
-                                type="button"
-                                className="btn-danger-outline"
-                                disabled={busy}
-                                onClick={() => void handleRevoke(link.id)}
-                              >
-                                Revoke
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </>
-                    ) : (
-                      <>
-                        <label className="field-label">
-                          Fan URL
-                          <input
-                            type="text"
-                            readOnly
-                            value={fanUrl}
-                            onFocus={(e) => e.currentTarget.select()}
-                          />
-                        </label>
-                        <label className="field-label">
-                          Kiosk URL
-                          <input
-                            type="text"
-                            readOnly
-                            value={kioskUrl}
-                            onFocus={(e) => e.currentTarget.select()}
-                          />
-                        </label>
-                        <div className="device-profile-actions" style={{ flexWrap: 'wrap' }}>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            onClick={() => copyUrl(fanUrl, 'Public Fan URL')}
-                          >
-                            Copy Fan URL
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-secondary"
-                            onClick={() => copyUrl(kioskUrl, 'Kiosk URL')}
-                          >
-                            Copy Kiosk URL
-                          </button>
-                          {link.active && (
-                            <>
-                              <a
-                                href={fanUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="btn-secondary"
-                                style={{
-                                  textDecoration: 'none',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                }}
-                              >
-                                Fan ↗
-                              </a>
-                              <a
-                                href={kioskUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="btn-secondary"
-                                style={{
-                                  textDecoration: 'none',
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                }}
-                              >
-                                Kiosk ↗
-                              </a>
-                              <button
-                                type="button"
-                                className="btn-danger-outline"
-                                disabled={busy}
-                                onClick={() => void handleRevoke(link.id)}
-                              >
-                                Revoke
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </>
-                    )}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn-danger-outline"
+                          disabled={busy}
+                          title="Permanently delete this expired or revoked link"
+                          onClick={() => void handleDelete(link.id)}
+                        >
+                          🗑 Delete
+                        </button>
+                      )}
+                    </div>
                   </div>
                 );
               })}
