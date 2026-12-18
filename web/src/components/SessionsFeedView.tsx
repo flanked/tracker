@@ -14,6 +14,17 @@ import { webApi } from '../api';
 import { SessionCalendarView } from './SessionCalendarView';
 
 const FEED_PAGE_SIZE = 20;
+const VIEW_MODE_STORAGE_KEY = 'tracking_web_events_view_mode';
+
+function loadSavedViewMode(): 'feed' | 'calendar' {
+  try {
+    return localStorage.getItem(VIEW_MODE_STORAGE_KEY) === 'calendar'
+      ? 'calendar'
+      : 'feed';
+  } catch {
+    return 'feed';
+  }
+}
 
 interface SessionsFeedViewProps {
   token: string;
@@ -89,8 +100,16 @@ export function SessionsFeedView({
   setEventInvitesText,
   onCreateEvent,
 }: SessionsFeedViewProps) {
-  const [viewMode, setViewMode] = useState<'feed' | 'calendar'>('feed');
+  const [viewMode, setViewMode] = useState<'feed' | 'calendar'>(loadSavedViewMode);
   const [searchInput, setSearchInput] = useState('');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [viewMode]);
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [dateFilter, setDateFilter] = useState('');
   const [starredOnly, setStarredOnly] = useState(false);

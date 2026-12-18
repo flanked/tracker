@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import {
   ActivityIndicator,
   FlatList,
@@ -25,6 +26,7 @@ import {
 import { SessionCalendarMobile } from './SessionCalendarMobile';
 
 const MOBILE_FEED_PAGE_SIZE = 15;
+const MOBILE_VIEW_MODE_STORAGE_KEY = 'tracking_mobile_events_view_mode';
 
 interface EventsFeedPanelProps {
   currentUserId: string;
@@ -76,6 +78,25 @@ export function EventsFeedPanel({
 }: EventsFeedPanelProps) {
   const [viewMode, setViewMode] = useState<'feed' | 'calendar'>('feed');
   const [searchInput, setSearchInput] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    void AsyncStorage.getItem(MOBILE_VIEW_MODE_STORAGE_KEY)
+      .then((saved) => {
+        if (active && (saved === 'feed' || saved === 'calendar')) {
+          setViewMode(saved);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleChangeViewMode = useCallback((next: 'feed' | 'calendar') => {
+    setViewMode(next);
+    void AsyncStorage.setItem(MOBILE_VIEW_MODE_STORAGE_KEY, next).catch(() => {});
+  }, []);
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [starredOnly, setStarredOnly] = useState(false);
 
@@ -419,7 +440,7 @@ export function EventsFeedPanel({
           <View style={styles.segmented}>
             <TouchableOpacity
               style={[styles.segBtn, viewMode === 'feed' && styles.segBtnActive]}
-              onPress={() => setViewMode('feed')}
+              onPress={() => handleChangeViewMode('feed')}
             >
               <Text
                 style={[styles.segText, viewMode === 'feed' && styles.segTextActive]}
@@ -429,7 +450,7 @@ export function EventsFeedPanel({
             </TouchableOpacity>
             <TouchableOpacity
               style={[styles.segBtn, viewMode === 'calendar' && styles.segBtnActive]}
-              onPress={() => setViewMode('calendar')}
+              onPress={() => handleChangeViewMode('calendar')}
             >
               <Text
                 style={[
