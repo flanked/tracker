@@ -3612,6 +3612,18 @@ button {
 }
 
 /* Adjacent Points / Position Change Log */
+.feed-card-score {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.feed-card-score .scorebug-pill {
+  font-size: 11px;
+  padding: 3px 9px;
+}
+
 .scoreboard-log-filters {
   display: flex;
   flex-wrap: wrap;

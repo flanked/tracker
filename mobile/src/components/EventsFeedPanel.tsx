@@ -16,6 +16,7 @@ import {
   formatRelativeEventTime,
   formatSourceLabel,
   getSessionEffectiveDate,
+  hasActiveScoreboard,
   isSessionEnded,
   type ActivityType,
   type SessionFeedQuery,
@@ -324,6 +325,25 @@ export function EventsFeedPanel({
             ? ` • Event (${s.participantIds.length} joined)`
             : ''}
         </Text>
+
+        {hasActiveScoreboard(s.scoreboard) && s.scoreboard && (
+          <View style={styles.scorePill}>
+            {s.scoreboard.mode === 'racing' ? (
+              <Text style={styles.scorePillText} numberOfLines={1}>
+                🏁 {s.scoreboard.period || 'Race'} • {s.scoreboard.raceOrder.length} ranked
+              </Text>
+            ) : (
+              <Text style={styles.scorePillText} numberOfLines={1}>
+                {s.scoreboard.homeTeamName}{' '}
+                <Text style={styles.scorePillNum}>{s.scoreboard.homeScore}</Text>
+                {' – '}
+                <Text style={styles.scorePillNum}>{s.scoreboard.awayScore}</Text>{' '}
+                {s.scoreboard.awayTeamName}
+                {s.scoreboard.period ? `  •  ${s.scoreboard.period}` : ''}
+              </Text>
+            )}
+          </View>
+        )}
 
         {s.tags && s.tags.length > 0 && (
           <View style={styles.tagsRow}>
@@ -840,6 +860,25 @@ const styles = StyleSheet.create({
   },
   startInlineText: { color: '#ffffff', fontSize: 11, fontWeight: '700' },
   openHint: { color: '#38bdf8', fontSize: 12, fontWeight: '700' },
+  scorePill: {
+    alignSelf: 'flex-start',
+    marginTop: 6,
+    backgroundColor: 'rgba(15, 23, 42, 0.9)',
+    borderWidth: 1,
+    borderColor: '#334155',
+    borderRadius: 999,
+    paddingHorizontal: 10,
+    paddingVertical: 3,
+  },
+  scorePillText: {
+    color: '#e2e8f0',
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  scorePillNum: {
+    color: '#38bdf8',
+    fontWeight: '800',
+  },
   emptyBox: {
     backgroundColor: '#0f172a',
     borderWidth: 1,

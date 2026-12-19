@@ -3,6 +3,7 @@ import {
   ACTIVITY_TYPES,
   formatRelativeEventTime,
   getSessionEffectiveDate,
+  hasActiveScoreboard,
   isSessionEnded,
   isSuperuser,
   type ActivityType,
@@ -12,6 +13,7 @@ import {
 } from '@tracking/shared';
 import { webApi } from '../api';
 import { SessionCalendarView } from './SessionCalendarView';
+import { ScorebugWidget } from './ScorebugWidget';
 
 const FEED_PAGE_SIZE = 20;
 const VIEW_MODE_STORAGE_KEY = 'tracking_web_events_view_mode';
@@ -618,6 +620,32 @@ export function SessionsFeedView({
                         ? ' • Following'
                         : ''}
                     </div>
+
+                    {hasActiveScoreboard(s.scoreboard) && s.scoreboard && (
+                      <div className="feed-card-score">
+                        <ScorebugWidget
+                          scoreboard={s.scoreboard}
+                          participantNames={Object.fromEntries(
+                            (s.scoreboard.racePositionLog ?? []).flatMap((ev) => {
+                              const entries: Array<[string, string]> = [];
+                              if (ev.participantId && ev.participantName) {
+                                entries.push([ev.participantId, ev.participantName]);
+                              }
+                              if (
+                                ev.overtakenParticipantId &&
+                                ev.overtakenParticipantName
+                              ) {
+                                entries.push([
+                                  ev.overtakenParticipantId,
+                                  ev.overtakenParticipantName,
+                                ]);
+                              }
+                              return entries;
+                            }),
+                          )}
+                        />
+                      </div>
+                    )}
 
                     {s.tags && s.tags.length > 0 && (
                       <div className="session-tags-row">
