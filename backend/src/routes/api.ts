@@ -158,6 +158,10 @@ const createSessionSchema = z.object({
   endedAt: z.string().datetime().optional(),
   scheduledStartAt: z.string().datetime().optional(),
   scheduledEndAt: z.string().datetime().optional(),
+  earlyNotificationMinutes: z
+    .union([z.literal(0), z.literal(5), z.literal(15), z.literal(30), z.literal(60)])
+    .optional(),
+  includeCreatorAsParticipant: z.boolean().optional(),
   status: z.enum(['scheduled', 'active', 'finished', 'completed', 'stopped']).optional(),
   invitedEmails: z.array(z.string().email()).max(100).optional(),
   deviceProfileIds: z.array(z.string().min(1).max(64)).max(50).optional(),
@@ -179,6 +183,10 @@ const updateSessionSchema = z.object({
   sampleRateHz: z.number().min(0.1).max(10).optional(),
   scheduledStartAt: z.string().datetime().nullable().optional(),
   scheduledEndAt: z.string().datetime().nullable().optional(),
+  earlyNotificationMinutes: z
+    .union([z.literal(0), z.literal(5), z.literal(15), z.literal(30), z.literal(60)])
+    .nullable()
+    .optional(),
   startedAt: z.string().datetime().optional(),
   endedAt: z.string().datetime().nullable().optional(),
   deviceProfileIds: z.array(z.string().min(1).max(128)).optional(),
@@ -744,6 +752,57 @@ export function registerApiRoutes(
     } catch (err) {
       return reply.code(403).send({
         error: err instanceof Error ? err.message : 'Unable to stop session',
+      });
+    }
+  });
+
+  /**
+   * Removes a participant from a session.
+   * Allowed for the event host (including removing themselves to be host-only),
+   * for any participant removing themselves, or for a superuser.
+   */
+  app.delete(
+    '/api/v1/sessions/:sessionId/participants/:participantUserId',
+    async (request, reply) => {
+      const user = await requireUser(auth, request, reply);
+      if (!user) return;
+
+      const { sessionId, participantUserId } = request.params as {
+        sessionId: string;
+        participantUserId: string;
+      };
+      try {
+        const session = await tracking.removeParticipant(
+          sessionId,
+          participantUserId,
+          user,
+        );
+        hub.broadcastSessionStatus(session);
+        return { session };
+      } catch (err) {
+        return reply.code(403).send({
+          error: err instanceof Error ? err.message : 'Unable to remove participant',
+        });
+      }
+    },
+  );
+
+  /**
+   * Adds the authenticated user as a participant of a session (e.g. when a host
+   * clicks "Start Tracking" on an event they host).
+   */
+  app.post('/api/v1/sessions/:sessionId/participants/self', async (request, reply) => {
+    const user = await requireUser(auth, request, reply);
+    if (!user) return;
+
+    const { sessionId } = request.params as { sessionId: string };
+    try {
+      const session = await tracking.joinAsParticipant(sessionId, user);
+      hub.broadcastSessionStatus(session);
+      return { session };
+    } catch (err) {
+      return reply.code(403).send({
+        error: err instanceof Error ? err.message : 'Unable to join as participant',
       });
     }
   });

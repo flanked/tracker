@@ -36,6 +36,7 @@ interface SessionMapPanelProps {
   onStopLocalTracking?: () => void;
   onResumeLocalTracking?: (session: TrackingSession) => void;
   onEndEvent?: (session: TrackingSession) => void;
+  onRemoveParticipant?: (sessionId: string, participantUserId: string) => void;
   isLiveMode: boolean;
   onActivateLive: () => void;
   onScrubAwayFromLive: () => void;
@@ -61,6 +62,7 @@ export function SessionMapPanel({
   onStopLocalTracking,
   onResumeLocalTracking,
   onEndEvent,
+  onRemoveParticipant,
   isLiveMode,
   onActivateLive,
   onScrubAwayFromLive,
@@ -390,13 +392,26 @@ export function SessionMapPanel({
           <View style={styles.participantsSection}>
             <View style={styles.rowBetween}>
               <Text style={styles.sectionTitle}>
-                Participants ({allTracks.length})
+                Participants ({sessionDetail?.session.participantIds.length ?? allTracks.length})
               </Text>
-              {selectedTrack && (
-                <Text style={styles.viewingBadge}>
-                  Viewing: {selectedTrack.firstName}
-                </Text>
-              )}
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                {sessionDetail?.session.participantIds.includes(currentUserId) &&
+                  onRemoveParticipant && (
+                    <TouchableOpacity
+                      style={styles.leavePillBtn}
+                      onPress={() =>
+                        onRemoveParticipant(sessionDetail.session.id, currentUserId)
+                      }
+                    >
+                      <Text style={styles.leavePillText}>Leave</Text>
+                    </TouchableOpacity>
+                  )}
+                {selectedTrack && (
+                  <Text style={styles.viewingBadge}>
+                    Viewing: {selectedTrack.firstName}
+                  </Text>
+                )}
+              </View>
             </View>
 
             <ScrollView
@@ -518,6 +533,21 @@ export function SessionMapPanel({
                         {track.firstName}
                       </Text>
                     </TouchableOpacity>
+                    {!isTracker &&
+                      sessionDetail &&
+                      (sessionDetail.session.ownerUserId === currentUserId ||
+                        isCurrentUserSuperuser) &&
+                      sessionDetail.session.participantIds.includes(track.userId) &&
+                      onRemoveParticipant && (
+                        <TouchableOpacity
+                          style={styles.removePartBtn}
+                          onPress={() =>
+                            onRemoveParticipant(sessionDetail.session.id, track.userId)
+                          }
+                        >
+                          <Text style={styles.removePartText}>Remove</Text>
+                        </TouchableOpacity>
+                      )}
                   </View>
                 );
               })}
@@ -553,21 +583,26 @@ export function SessionMapPanel({
                   </Text>
                 </View>
                 <View style={styles.activeEventBarBtns}>
-                  {isRecordingThis && onStopLocalTracking && (
+                  {isRecordingThis && onStopLocalTracking ? (
                     <TouchableOpacity
                       style={styles.barStopLocalBtn}
                       onPress={onStopLocalTracking}
                     >
-                      <Text style={styles.barBtnText}>Stop</Text>
+                      <Text style={styles.barBtnText}>Stop Tracking</Text>
                     </TouchableOpacity>
-                  )}
-                  {isLocallyStoppedThis && !isRecordingThis && onResumeLocalTracking && (
-                    <TouchableOpacity
-                      style={styles.barResumeBtn}
-                      onPress={() => onResumeLocalTracking(sess)}
-                    >
-                      <Text style={styles.barBtnText}>▶ Resume</Text>
-                    </TouchableOpacity>
+                  ) : (
+                    !isRecordingThis &&
+                    onResumeLocalTracking &&
+                    (isCreator ||
+                      isCurrentUserSuperuser ||
+                      sess.participantIds.includes(currentUserId)) && (
+                      <TouchableOpacity
+                        style={styles.barResumeBtn}
+                        onPress={() => onResumeLocalTracking(sess)}
+                      >
+                        <Text style={styles.barBtnText}>▶ Start Tracking</Text>
+                      </TouchableOpacity>
+                    )
                   )}
                   {isCreator && onEndEvent && (
                     <TouchableOpacity
@@ -911,4 +946,21 @@ const styles = StyleSheet.create({
     paddingVertical: 7,
   },
   barBtnText: { color: '#ffffff', fontSize: 12, fontWeight: '800' },
+  leavePillBtn: {
+    borderWidth: 1,
+    borderColor: '#ef4444',
+    borderRadius: 999,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+  },
+  leavePillText: { color: '#fca5a5', fontSize: 10, fontWeight: '700' },
+  removePartBtn: {
+    marginTop: 2,
+    borderWidth: 1,
+    borderColor: '#ef4444',
+    borderRadius: 6,
+    paddingHorizontal: 5,
+    paddingVertical: 1,
+  },
+  removePartText: { color: '#fca5a5', fontSize: 9, fontWeight: '700' },
 });

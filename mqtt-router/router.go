@@ -47,9 +47,10 @@ type SessionDoc struct {
 	Status           string                     `bson:"status"`
 	StartedAt        time.Time                  `bson:"startedAt"`
 	EndedAt          *time.Time                 `bson:"endedAt,omitempty"`
-	ScheduledStartAt *time.Time                 `bson:"scheduledStartAt,omitempty"`
-	ScheduledEndAt   *time.Time                 `bson:"scheduledEndAt,omitempty"`
-	TrackerClaims    map[string]TrackerClaimDoc `bson:"trackerClaims,omitempty"`
+	ScheduledStartAt         *time.Time                 `bson:"scheduledStartAt,omitempty"`
+	ScheduledEndAt           *time.Time                 `bson:"scheduledEndAt,omitempty"`
+	EarlyNotificationMinutes int                        `bson:"earlyNotificationMinutes,omitempty"`
+	TrackerClaims            map[string]TrackerClaimDoc `bson:"trackerClaims,omitempty"`
 }
 
 type cachedItem[T any] struct {
@@ -480,6 +481,9 @@ func matchSessionsByTimeRange(sessions []SessionDoc, ts time.Time) []SessionDoc 
 		}
 		if rangeStart.IsZero() {
 			continue
+		}
+		if s.EarlyNotificationMinutes > 0 {
+			rangeStart = rangeStart.Add(-time.Duration(s.EarlyNotificationMinutes) * time.Minute)
 		}
 
 		var rangeEnd time.Time

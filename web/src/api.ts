@@ -13,6 +13,7 @@ import {
   DeleteSessionResponse,
   DeviceProfile,
   DeviceProfileWithTokenResponse,
+  EarlyNotificationMinutes,
   EventPreview,
   FollowedUserEventsResponse,
   InviteFriendResponse,
@@ -201,6 +202,8 @@ export const webApi = {
       invitedEmails: string[];
       scheduledStartAt?: string;
       scheduledEndAt?: string;
+      earlyNotificationMinutes?: EarlyNotificationMinutes;
+      includeCreatorAsParticipant?: boolean;
     },
   ): Promise<{ session: TrackingSession }> {
     return requestJson<{ session: TrackingSession }>(
@@ -216,6 +219,8 @@ export const webApi = {
           invitedEmails: input.invitedEmails,
           scheduledStartAt: input.scheduledStartAt,
           scheduledEndAt: input.scheduledEndAt,
+          earlyNotificationMinutes: input.earlyNotificationMinutes,
+          includeCreatorAsParticipant: input.includeCreatorAsParticipant,
           status: input.scheduledStartAt ? 'scheduled' : 'active',
           deviceMetadata: {
             deviceId: 'web-event-host',
@@ -241,6 +246,29 @@ export const webApi = {
   stopSession(token: string, sessionId: string): Promise<{ session: TrackingSession }> {
     return requestJson<{ session: TrackingSession }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/stop`,
+      { method: 'POST', body: JSON.stringify({}) },
+      token,
+    );
+  },
+
+  removeSessionParticipant(
+    token: string,
+    sessionId: string,
+    participantUserId: string,
+  ): Promise<{ session: TrackingSession }> {
+    return requestJson<{ session: TrackingSession }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(participantUserId)}`,
+      { method: 'DELETE' },
+      token,
+    );
+  },
+
+  joinSessionAsParticipant(
+    token: string,
+    sessionId: string,
+  ): Promise<{ session: TrackingSession }> {
+    return requestJson<{ session: TrackingSession }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/participants/self`,
       { method: 'POST', body: JSON.stringify({}) },
       token,
     );

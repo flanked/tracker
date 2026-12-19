@@ -1,6 +1,10 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { AppState, NativeModules, Platform } from 'react-native';
-import type { TrackingSession } from '@tracking/shared';
+import {
+  getSessionTrackingWindowStartMs,
+  normalizeEarlyNotificationMinutes,
+  type TrackingSession,
+} from '@tracking/shared';
 
 const NOTIFICATION_LOG_KEY = 'tracking.event_notifications.v1';
 
@@ -43,16 +47,91 @@ async function persistNotification(record: EventNotificationRecord): Promise<voi
   }
 }
 
-function tryNativeOsNotification(title: string, body: string): void {
-  // If a native Android/iOS notification bridge is linked, invoke it cleanly.
-  const bridge = NativeModules.TrackingNotifications as
-    | { showNotification?: (t: string, b: string) => void }
+interface TrackingNotificationsNativeBridge {
+  showNotification?: (title: string, body: string, sessionId?: string | null) => void;
+  scheduleEventNotification?: (
+    sessionId: string,
+    triggerAtMs: number,
+    title: string,
+    body: string,
+  ) => void;
+  cancelEventNotification?: (sessionId: string) => void;
+}
+
+const scheduledSessionIds = new Set<string>();
+
+function getNativeNotificationBridge(): TrackingNotificationsNativeBridge | undefined {
+  return NativeModules.TrackingNotifications as
+    | TrackingNotificationsNativeBridge
     | undefined;
+}
+
+function tryNativeOsNotification(title: string, body: string, sessionId?: string): void {
+  const bridge = getNativeNotificationBridge();
   if (bridge?.showNotification) {
-    bridge.showNotification(title, body);
+    bridge.showNotification(title, body, sessionId ?? null);
   } else {
-    // Structured diagnostic log for background notification delivery
     console.info(`[Notification][${Platform.OS}] ${title}: ${body}`);
+  }
+}
+
+/**
+ * Schedules OS-level local notifications for upcoming events the user is a
+ * participant in (at `scheduledStartAt - earlyNotificationMinutes`, or at
+ * `scheduledStartAt`). Tapping the notification opens the app to that session
+ * and starts tracking, allowing sockets to stay closed while backgrounded.
+ */
+export function syncScheduledEventNotifications(
+  sessions: TrackingSession[],
+  userId: string,
+): void {
+  const bridge = getNativeNotificationBridge();
+  if (!bridge?.scheduleEventNotification) return;
+
+  const nowMs = Date.now();
+  const nextActiveIds = new Set<string>();
+
+  for (const s of sessions) {
+    if (s.status !== 'scheduled' || !s.scheduledStartAt) continue;
+    if (!s.participantIds.includes(userId)) continue;
+
+    const triggerAtMs = getSessionTrackingWindowStartMs(s);
+    if (!triggerAtMs || triggerAtMs <= nowMs) continue;
+
+    nextActiveIds.add(s.id);
+    const earlyMin = normalizeEarlyNotificationMinutes(s.earlyNotificationMinutes);
+    const gameTimeStr = new Date(s.scheduledStartAt).toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+    const title =
+      earlyMin > 0
+        ? `${s.locationName} starts in ${earlyMin} min`
+        : `${s.locationName} is starting`;
+    const body =
+      earlyMin > 0
+        ? `Tap to open and start early tracking (game starts at ${gameTimeStr}).`
+        : `Tap to open Tracking and begin recording.`;
+
+    try {
+      bridge.scheduleEventNotification(s.id, triggerAtMs, title, body);
+    } catch {
+      // Ignore alarm scheduling error
+    }
+  }
+
+  for (const oldId of Array.from(scheduledSessionIds)) {
+    if (!nextActiveIds.has(oldId)) {
+      try {
+        bridge.cancelEventNotification?.(oldId);
+      } catch {
+        // ignore
+      }
+      scheduledSessionIds.delete(oldId);
+    }
+  }
+  for (const id of nextActiveIds) {
+    scheduledSessionIds.add(id);
   }
 }
 
@@ -74,7 +153,7 @@ export async function dispatchEventNotification(input: {
   };
 
   if (backgrounded) {
-    tryNativeOsNotification(record.title, record.body);
+    tryNativeOsNotification(record.title, record.body, record.sessionId);
   }
 
   await persistNotification(record);

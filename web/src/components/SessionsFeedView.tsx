@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ACTIVITY_TYPES,
+  EARLY_NOTIFICATION_OPTIONS,
   formatRelativeEventTime,
   getSessionEffectiveDate,
   hasActiveScoreboard,
   isSessionEnded,
   isSuperuser,
   type ActivityType,
+  type EarlyNotificationMinutes,
   type SessionFilterScope,
   type TrackingSession,
   type UserProfile,
@@ -61,6 +63,10 @@ interface SessionsFeedViewProps {
   setEventScheduledStart: (v: string) => void;
   eventDurationMinutes: number;
   setEventDurationMinutes: (v: number) => void;
+  eventEarlyNotificationMinutes: EarlyNotificationMinutes;
+  setEventEarlyNotificationMinutes: (v: EarlyNotificationMinutes) => void;
+  eventIncludeCreator: boolean;
+  setEventIncludeCreator: (v: boolean) => void;
   eventInvitesText: string;
   setEventInvitesText: (v: string) => void;
   onCreateEvent: (e: React.FormEvent) => void;
@@ -98,6 +104,10 @@ export function SessionsFeedView({
   setEventScheduledStart,
   eventDurationMinutes,
   setEventDurationMinutes,
+  eventEarlyNotificationMinutes,
+  setEventEarlyNotificationMinutes,
+  eventIncludeCreator,
+  setEventIncludeCreator,
   eventInvitesText,
   setEventInvitesText,
   onCreateEvent,
@@ -427,6 +437,34 @@ export function SessionsFeedView({
                   />
                 </label>
               )}
+              <label className="field-label">
+                Early Notification &amp; Tracking Window
+                <select
+                  value={eventEarlyNotificationMinutes}
+                  onChange={(e) =>
+                    setEventEarlyNotificationMinutes(
+                      Number(e.target.value) as EarlyNotificationMinutes,
+                    )
+                  }
+                >
+                  {EARLY_NOTIFICATION_OPTIONS.map((mins) => (
+                    <option key={mins} value={mins}>
+                      {mins === 0 ? 'Off (at game start)' : `${mins} min early`}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label
+                className="field-label"
+                style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}
+              >
+                <input
+                  type="checkbox"
+                  checked={eventIncludeCreator}
+                  onChange={(e) => setEventIncludeCreator(e.target.checked)}
+                />
+                <span>Include me as a participant (auto-start tracker)</span>
+              </label>
               <textarea
                 rows={2}
                 placeholder="Invite emails (comma-separated)"
@@ -612,6 +650,9 @@ export function SessionsFeedView({
                       {s.status === 'scheduled' && s.scheduledStartAt
                         ? `${formatRelativeEventTime(s.scheduledStartAt)} • ${effDate.toLocaleString()}`
                         : effDate.toLocaleString()}
+                      {s.earlyNotificationMinutes && s.earlyNotificationMinutes > 0
+                        ? ` • 🔔 ${s.earlyNotificationMinutes}m early tracking`
+                        : ''}
                       {s.visibility === 'public_event'
                         ? ` • Event (${s.participantIds.length} joined)`
                         : ''}

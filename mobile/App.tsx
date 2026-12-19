@@ -13,6 +13,7 @@ import { StatusBar } from 'expo-status-bar';
 import {
   filterSessionsByScope,
   getPastSessionsOrdered,
+  getSessionTrackingWindowStartMs,
   getUpcomingSessionsOrdered,
   getUserInitials,
   GpsKalmanInterpolator,
@@ -32,6 +33,7 @@ import {
   type DeviceProfile,
   type DeviceProfileWithTokenResponse,
   type DeviceSourceType,
+  type EarlyNotificationMinutes,
   type FollowedUserEventsResponse,
   type InviteFriendResponse,
   type PreferredTrackingDevice,
@@ -99,6 +101,7 @@ import {
   notifyEventEnded,
   notifyEventStarting,
   subscribeEventNotifications,
+  syncScheduledEventNotifications,
   type EventNotificationRecord,
 } from './src/services/eventNotificationService';
 import { TrackingClient } from './src/services/trackingClient';
@@ -342,18 +345,32 @@ export default function App() {
     });
   }, []);
 
-  // Capture deep links like tracking://join/<token> or https://.../join/<token>
+  const pendingNotifSessionRef = useRef<{ sessionId: string; autostart: boolean } | null>(null);
+
+  // Capture deep links like tracking://join/<token> or tracking://session/<id>?autostart=1
   useEffect(() => {
-    Linking.getInitialURL().then((url) => {
-      if (url) {
-        const tok = parseInviteToken(url);
-        if (tok && url.includes('/join/')) setPendingInviteToken(tok);
+    const handleIncomingUrl = (url: string | null) => {
+      if (!url) return;
+      const sessionMatch = /tracking:\/\/session\/([^/?#]+)(\?.*)?$/i.exec(url);
+      if (sessionMatch) {
+        const sid = decodeURIComponent(sessionMatch[1]);
+        const autostart = /[?&]autostart=1/i.test(sessionMatch[2] ?? '');
+        pendingNotifSessionRef.current = { sessionId: sid, autostart };
+        setActiveTab('events');
+        setSelectedSessionId(sid);
+        const existing = sessionsRef.current.find((s) => s.id === sid);
+        if (existing && autostart && !activeSessionRef.current) {
+          pendingNotifSessionRef.current = null;
+          void handleResumeTrackingRef.current(existing);
+        }
+        return;
       }
-    });
-    const sub = Linking.addEventListener('url', ({ url }) => {
       const tok = parseInviteToken(url);
       if (tok && url.includes('/join/')) setPendingInviteToken(tok);
-    });
+    };
+
+    Linking.getInitialURL().then(handleIncomingUrl);
+    const sub = Linking.addEventListener('url', ({ url }) => handleIncomingUrl(url));
     return () => sub.remove();
   }, []);
 
@@ -773,14 +790,13 @@ export default function App() {
                 ? { ...prev, session: nextSess }
                 : prev,
             );
-            const isMember =
-              nextSess.ownerUserId === currentUser.id ||
-              nextSess.participantIds.includes(currentUser.id);
+            // Only auto-start tracking if the user is in participantIds (host-only users do not auto-start)
+            const isParticipant = nextSess.participantIds.includes(currentUser.id);
             const wasStoppedLocally = Boolean(
               locallyStoppedRef.current[nextSess.id],
             );
             if (
-              isMember &&
+              isParticipant &&
               !wasStoppedLocally &&
               activeSessionRef.current?.id !== nextSess.id &&
               !activeSessionRef.current
@@ -1220,7 +1236,23 @@ export default function App() {
           };
         }
       }
-      await activateLocalTrackingForSession(startedSession);
+      setSessions((prev) =>
+        prev.map((s) => (s.id === startedSession.id ? startedSession : s)),
+      );
+      setSessionDetail((prev) =>
+        prev && prev.session.id === startedSession.id
+          ? { ...prev, session: startedSession }
+          : prev,
+      );
+      // Only auto-start local tracking if the user is a participant; a host who opted out
+      // can tap "Start Tracking" to become a participant and start recording.
+      const currentUid = userRef.current?.id;
+      if (currentUid && startedSession.participantIds.includes(currentUid)) {
+        await activateLocalTrackingForSession(startedSession);
+      } else {
+        setSelectedSessionId(startedSession.id);
+        setActiveTab('events');
+      }
     },
     [activateLocalTrackingForSession],
   );
@@ -1427,17 +1459,44 @@ export default function App() {
     [],
   );
 
-  // Sync pending offline sessions and immediately reconnect WS/MQTT when returning to foreground
+  // Battery-friendly socket lifecycle: keep WS & MQTT sockets open ONLY while the app is
+  // foregrounded (unless actively recording). When backgrounded, close idle sockets so the
+  // antenna isn't kept open draining battery; OS event notifications wake the user to reopen.
   useEffect(() => {
     const sub = AppState.addEventListener('change', (nextState) => {
-      if (nextState === 'active' && authTokenRef.current) {
-        clientRef.current.reconnectWebSocketNow();
-        mqttTrackingClientRef.current.reconnectNow();
-        void syncPendingRef.current();
+      if (nextState === 'active') {
+        if (authTokenRef.current) {
+          clientRef.current.reconnectWebSocketNow();
+          mqttTrackingClientRef.current.reconnectNow();
+          void syncPendingRef.current();
+        }
+      } else if (!activeSessionRef.current) {
+        clientRef.current.disconnectWebSocket();
+        mqttTrackingClientRef.current.disconnect();
       }
     });
     return () => sub.remove();
   }, []);
+
+  // Schedule native OS notifications for upcoming participant events (at game start or 5/15/30/60m early)
+  useEffect(() => {
+    if (!user) return;
+    syncScheduledEventNotifications(sessions, user.id);
+
+    // Fulfill any pending notification deep-link once sessions finish loading
+    const pending = pendingNotifSessionRef.current;
+    if (pending) {
+      const target = sessions.find((s) => s.id === pending.sessionId);
+      if (target) {
+        pendingNotifSessionRef.current = null;
+        setActiveTab('events');
+        setSelectedSessionId(target.id);
+        if (pending.autostart && !activeSessionRef.current) {
+          void handleResumeTrackingRef.current(target);
+        }
+      }
+    }
+  }, [sessions, user]);
 
   useEffect(() => {
     if (!user || pendingUploadCount === 0) return;
@@ -1465,21 +1524,22 @@ export default function App() {
         }
       }
 
-      // 2. Check upcoming scheduled events whose start time has arrived
+      // 2. Check upcoming scheduled events whose tracking window (scheduledStartAt - earlyNotificationMinutes) has opened
       for (const s of sessionsRef.current) {
         if (s.status !== 'scheduled') continue;
         if (handledScheduleStartsRef.current.has(s.id)) continue;
-        const isMember =
-          s.ownerUserId === currentUser.id ||
-          s.participantIds.includes(currentUser.id);
-        if (!isMember) continue;
+        // Only auto-start for users who remain in participantIds
+        if (!s.participantIds.includes(currentUser.id)) continue;
 
-        const startMs = new Date(s.scheduledStartAt ?? s.startedAt).getTime();
+        const windowStartMs =
+          getSessionTrackingWindowStartMs(s) ??
+          new Date(s.scheduledStartAt ?? s.startedAt).getTime();
+        const gameStartMs = new Date(s.scheduledStartAt ?? s.startedAt).getTime();
         const endMs = s.scheduledEndAt
           ? new Date(s.scheduledEndAt).getTime()
-          : startMs + 2 * 60 * 60 * 1000;
+          : gameStartMs + 2 * 60 * 60 * 1000;
 
-        if (nowMs >= startMs && nowMs < endMs) {
+        if (nowMs >= windowStartMs && nowMs < endMs) {
           handledScheduleStartsRef.current.add(s.id);
           const autoStart = Boolean(currentUser.autoStartStopEvents);
           void notifyEventStarting({
@@ -1747,6 +1807,8 @@ export default function App() {
     invitedEmails: string[];
     scheduledStartAt?: string;
     scheduledEndAt?: string;
+    earlyNotificationMinutes?: EarlyNotificationMinutes;
+    includeCreatorAsParticipant?: boolean;
   }) => {
     if (!user) return;
     const isScheduled = Boolean(
@@ -1779,6 +1841,8 @@ export default function App() {
         invitedEmails: opts.invitedEmails,
         scheduledStartAt: opts.scheduledStartAt,
         scheduledEndAt: opts.scheduledEndAt,
+        earlyNotificationMinutes: opts.earlyNotificationMinutes,
+        includeCreatorAsParticipant: opts.includeCreatorAsParticipant,
         status: isScheduled ? 'scheduled' : 'active',
       });
     } catch {
@@ -1893,10 +1957,11 @@ export default function App() {
   };
 
   /**
-   * Resumes local tracking on a session that was stopped locally while still active.
+   * Starts or resumes local tracking on an active/scheduled session.
+   * If a host is not yet in `participantIds`, automatically joins them as a participant first.
    */
   const handleResumeTracking = async (session: TrackingSession) => {
-    const latest = sessionsRef.current.find((s) => s.id === session.id) ?? session;
+    let latest = sessionsRef.current.find((s) => s.id === session.id) ?? session;
     if (isSessionEnded(latest.status)) {
       setLocallyStoppedSessions((prev) => {
         const copy = { ...prev };
@@ -1905,12 +1970,60 @@ export default function App() {
       });
       return;
     }
+    const currentUid = userRef.current?.id;
+    if (
+      currentUid &&
+      !latest.id.startsWith('local-') &&
+      !latest.participantIds.includes(currentUid)
+    ) {
+      try {
+        latest = await clientRef.current.joinSessionAsParticipant(latest.id);
+        setSessions((prev) => prev.map((s) => (s.id === latest.id ? latest : s)));
+        setSessionDetail((prev) =>
+          prev && prev.session.id === latest.id
+            ? { ...prev, session: latest }
+            : prev,
+        );
+      } catch {
+        // Proceed with local tracking even if offline
+      }
+    }
     setLocallyStoppedSessions((prev) => {
       const copy = { ...prev };
       delete copy[session.id];
       return copy;
     });
     await activateLocalTrackingForSession(latest);
+  };
+
+  const handleResumeTrackingRef = useRef(handleResumeTracking);
+  handleResumeTrackingRef.current = handleResumeTracking;
+
+  const handleRemoveParticipant = async (
+    sessionId: string,
+    targetUserId: string,
+  ) => {
+    if (sessionId.startsWith('local-')) return;
+    try {
+      const updated = await clientRef.current.removeSessionParticipant(
+        sessionId,
+        targetUserId,
+      );
+      setSessions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      setSessionDetail((prev) =>
+        prev && prev.session.id === updated.id
+          ? { ...prev, session: updated }
+          : prev,
+      );
+      if (
+        targetUserId === userRef.current?.id &&
+        activeSessionRef.current?.id === sessionId
+      ) {
+        await handleStopTracking();
+      }
+    } catch {
+      // Ignore error
+    }
   };
 
   /**
@@ -2509,6 +2622,7 @@ export default function App() {
               onStopLocalTracking={() => void handleStopTracking()}
               onResumeLocalTracking={(sess) => void handleResumeTracking(sess)}
               onEndEvent={(sess) => void handleEndEvent(sess)}
+              onRemoveParticipant={(sid, uid) => void handleRemoveParticipant(sid, uid)}
               isLiveMode={isLiveMode}
               onActivateLive={() => {
                 if (!selectedSessionId) return;

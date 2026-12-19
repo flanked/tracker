@@ -10,8 +10,11 @@ import {
 } from 'react-native';
 import {
   ACTIVITY_TYPES,
+  EARLY_NOTIFICATION_OPTIONS,
   isSessionEnded,
+  normalizeEarlyNotificationMinutes,
   type ActivityType,
+  type EarlyNotificationMinutes,
   type TrackingSession,
   type UpdateSessionRequest,
 } from '@tracking/shared';
@@ -58,6 +61,8 @@ export function EditEventModal({
   const [activityType, setActivityType] = useState<ActivityType>('running');
   const [scheduledStartText, setScheduledStartText] = useState('');
   const [scheduledEndText, setScheduledEndText] = useState('');
+  const [earlyNotificationMinutes, setEarlyNotificationMinutes] =
+    useState<EarlyNotificationMinutes>(0);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -72,6 +77,9 @@ export function EditEventModal({
     );
     setScheduledEndText(
       formatLocalDateTimeInput(session.scheduledEndAt ?? session.endedAt),
+    );
+    setEarlyNotificationMinutes(
+      normalizeEarlyNotificationMinutes(session.earlyNotificationMinutes),
     );
     setConfirmDelete(false);
     setError(null);
@@ -112,6 +120,7 @@ export function EditEventModal({
         activityType,
         scheduledStartAt,
         scheduledEndAt,
+        earlyNotificationMinutes,
       });
       onClose();
     } catch (err) {
@@ -225,6 +234,31 @@ export function EditEventModal({
               placeholderTextColor="#64748b"
               autoCapitalize="none"
             />
+
+            <Text style={styles.label}>
+              Early Notification &amp; Tracking Window
+            </Text>
+            <View style={styles.chipRow}>
+              {EARLY_NOTIFICATION_OPTIONS.map((mins) => (
+                <TouchableOpacity
+                  key={mins}
+                  style={[
+                    styles.chip,
+                    earlyNotificationMinutes === mins && styles.chipActive,
+                  ]}
+                  onPress={() => setEarlyNotificationMinutes(mins)}
+                >
+                  <Text
+                    style={[
+                      styles.chipText,
+                      earlyNotificationMinutes === mins && styles.chipTextActive,
+                    ]}
+                  >
+                    {mins === 0 ? 'Off' : `${mins}m early`}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
 
             {error && <Text style={styles.errorText}>{error}</Text>}
 

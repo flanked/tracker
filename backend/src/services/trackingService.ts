@@ -180,6 +180,13 @@ function toSession(
     participantIds: doc.participantIds,
     scheduledStartAt: doc.scheduledStartAt?.toISOString(),
     scheduledEndAt: doc.scheduledEndAt?.toISOString(),
+    earlyNotificationMinutes:
+      doc.earlyNotificationMinutes === 5 ||
+      doc.earlyNotificationMinutes === 15 ||
+      doc.earlyNotificationMinutes === 30 ||
+      doc.earlyNotificationMinutes === 60
+        ? doc.earlyNotificationMinutes
+        : 0,
     startedAt: doc.startedAt.toISOString(),
     endedAt: doc.endedAt?.toISOString(),
     updatedAt: doc.updatedAt.toISOString(),
@@ -229,6 +236,8 @@ export class TrackingService {
       endedAt?: string;
       scheduledStartAt?: string;
       scheduledEndAt?: string;
+      earlyNotificationMinutes?: number;
+      includeCreatorAsParticipant?: boolean;
       status?: SessionStatus;
       deviceProfileIds?: string[];
     },
@@ -299,12 +308,17 @@ export class TrackingService {
       },
       invitedEmails: normalizedInvites,
       ...(inviteToken ? { inviteToken } : {}),
-      participantIds: [user.id],
+      participantIds:
+        input.includeCreatorAsParticipant === false ? [] : [user.id],
       ...(input.deviceProfileIds && input.deviceProfileIds.length > 0
         ? { deviceProfileIds: Array.from(new Set(input.deviceProfileIds)) }
         : {}),
       scheduledStartAt,
       scheduledEndAt,
+      ...(input.earlyNotificationMinutes &&
+      [5, 15, 30, 60].includes(input.earlyNotificationMinutes)
+        ? { earlyNotificationMinutes: input.earlyNotificationMinutes }
+        : {}),
       startedAt,
       endedAt,
       updatedAt: now,
@@ -352,7 +366,9 @@ export class TrackingService {
         updatedAt: now,
       },
     };
-    if (!isParticipant) {
+    // Only auto-add non-owner invited users; a host who opted out of participating
+    // remains host-only until they explicitly click "Start Tracking".
+    if (!isParticipant && !isOwner) {
       updateOps.$addToSet = { participantIds: user.id };
     }
 
@@ -364,15 +380,92 @@ export class TrackingService {
   }
 
   /**
-   * Automatically activates scheduled sessions whose scheduled start time has arrived
-   * (and have not already passed their scheduled end time).
+   * Removes a participant from a session.
+   * Allowed for the event host (who can remove any participant including themselves),
+   * for any participant removing themselves, or for a superuser.
+   */
+  async removeParticipant(
+    sessionId: string,
+    targetUserId: string,
+    actor: UserProfile,
+  ): Promise<TrackingSession> {
+    if (!ObjectId.isValid(sessionId)) {
+      throw new Error('Invalid session ID.');
+    }
+    const _id = new ObjectId(sessionId);
+    const existing = await this.mongo.collections.sessions.findOne({ _id });
+    if (!existing) {
+      throw new Error('Session not found.');
+    }
+    const isOwner = existing.ownerUserId === actor.id;
+    const isSelf = actor.id === targetUserId;
+    if (!isOwner && !isSelf && !isSuperuser(actor)) {
+      throw new Error('Only the host can remove other participants.');
+    }
+
+    const now = new Date();
+    await this.mongo.collections.sessions.updateOne(
+      { _id },
+      {
+        $pull: { participantIds: targetUserId },
+        $set: { updatedAt: now },
+      },
+    );
+    this.batcher.invalidateRoutingCache();
+    const updated = await this.mongo.collections.sessions.findOne({ _id });
+    if (!updated) throw new Error('Session not found after update.');
+    return toSession(updated, this.publicWebUrl, actor.id);
+  }
+
+  /**
+   * Adds the calling user to `participantIds` (e.g. when a host clicks "Start Tracking"
+   * or rejoins as a participant).
+   */
+  async joinAsParticipant(
+    sessionId: string,
+    user: UserProfile,
+  ): Promise<TrackingSession> {
+    if (!ObjectId.isValid(sessionId)) {
+      throw new Error('Invalid session ID.');
+    }
+    const _id = new ObjectId(sessionId);
+    const existing = await this.mongo.collections.sessions.findOne({ _id });
+    if (!existing) {
+      throw new Error('Session not found.');
+    }
+    const isOwner = existing.ownerUserId === user.id;
+    const isInvited = existing.invitedEmails.includes(user.email.toLowerCase());
+    const isOpenPublic = existing.visibility === 'public_event' && !existing.inviteOnly;
+    if (!isOwner && !isInvited && !isOpenPublic && !isSuperuser(user)) {
+      throw new Error('You do not have permission to join this event as a participant.');
+    }
+
+    const now = new Date();
+    await this.mongo.collections.sessions.updateOne(
+      { _id },
+      {
+        $addToSet: { participantIds: user.id },
+        $set: { updatedAt: now },
+      },
+    );
+    this.batcher.invalidateRoutingCache();
+    const updated = await this.mongo.collections.sessions.findOne({ _id });
+    if (!updated) throw new Error('Session not found after update.');
+    return toSession(updated, this.publicWebUrl, user.id);
+  }
+
+  /**
+   * Automatically activates scheduled sessions whose tracking window has opened
+   * (`scheduledStartAt - earlyNotificationMinutes`, keeping `scheduledStartAt` unchanged
+   * as the game start time).
    */
   async startDueScheduledSessions(): Promise<TrackingSession[]> {
     const now = new Date();
-    const dueDocs = await this.mongo.collections.sessions
+    const maxEarlyLookahead = new Date(now.getTime() + 60 * 60_000);
+    const candidateDocs = await this.mongo.collections.sessions
       .find({
         status: 'scheduled',
-        scheduledStartAt: { $lte: now },
+        scheduledStartAt: { $lte: maxEarlyLookahead },
         $or: [
           { scheduledEndAt: { $exists: false } },
           { scheduledEndAt: { $gt: now } },
@@ -380,12 +473,26 @@ export class TrackingService {
       })
       .toArray();
 
+    const dueDocs = candidateDocs.filter((doc) => {
+      if (!doc.scheduledStartAt) return false;
+      const earlyMin =
+        doc.earlyNotificationMinutes === 5 ||
+        doc.earlyNotificationMinutes === 15 ||
+        doc.earlyNotificationMinutes === 30 ||
+        doc.earlyNotificationMinutes === 60
+          ? doc.earlyNotificationMinutes
+          : 0;
+      const windowStartMs = doc.scheduledStartAt.getTime() - earlyMin * 60_000;
+      return now.getTime() >= windowStartMs;
+    });
+
     if (dueDocs.length === 0) return [];
 
     const startedSessions: TrackingSession[] = [];
     for (const doc of dueDocs) {
       if (!doc._id) continue;
-      const startTime = doc.scheduledStartAt ?? now;
+      // Keep startedAt at the actual window open time while preserving scheduledStartAt as game start time
+      const startTime = now;
       await this.mongo.collections.sessions.updateOne(
         { _id: doc._id, status: 'scheduled' },
         {
@@ -741,6 +848,14 @@ export class TrackingService {
     }
     if (input.sampleRateHz !== undefined) {
       setFields.sampleRateHz = clampSampleRateHz(input.sampleRateHz);
+    }
+    if (input.earlyNotificationMinutes === null || input.earlyNotificationMinutes === 0) {
+      unsetFields.earlyNotificationMinutes = '';
+    } else if (
+      input.earlyNotificationMinutes !== undefined &&
+      [5, 15, 30, 60].includes(input.earlyNotificationMinutes)
+    ) {
+      setFields.earlyNotificationMinutes = input.earlyNotificationMinutes;
     }
     if (input.startedAt !== undefined) {
       const parsedStarted = new Date(input.startedAt);

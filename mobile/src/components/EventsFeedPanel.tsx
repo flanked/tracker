@@ -13,12 +13,14 @@ import {
 } from 'react-native';
 import {
   ACTIVITY_TYPES,
+  EARLY_NOTIFICATION_OPTIONS,
   formatRelativeEventTime,
   formatSourceLabel,
   getSessionEffectiveDate,
   hasActiveScoreboard,
   isSessionEnded,
   type ActivityType,
+  type EarlyNotificationMinutes,
   type SessionFeedQuery,
   type SessionFeedResponse,
   type SessionFilterScope,
@@ -50,6 +52,8 @@ interface EventsFeedPanelProps {
     invitedEmails: string[];
     scheduledStartAt: string;
     scheduledEndAt: string;
+    earlyNotificationMinutes?: EarlyNotificationMinutes;
+    includeCreatorAsParticipant?: boolean;
   }) => void;
   onOpenProfileSettings: () => void;
   onOpenFollowedUserEvents: (userId: string) => void;
@@ -117,6 +121,10 @@ export function EventsFeedPanel({
   const [startsInMinutes, setStartsInMinutes] = useState('15');
   const [durationMinutes, setDurationMinutes] = useState('60');
   const [isPublicEvent, setIsPublicEvent] = useState(true);
+  const [earlyNotificationMinutes, setEarlyNotificationMinutes] =
+    useState<EarlyNotificationMinutes>(0);
+  const [includeCreatorAsParticipant, setIncludeCreatorAsParticipant] =
+    useState(true);
   const [invitesText, setInvitesText] = useState('');
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -232,9 +240,13 @@ export function EventsFeedPanel({
       invitedEmails,
       scheduledStartAt: startDate.toISOString(),
       scheduledEndAt: endDate.toISOString(),
+      earlyNotificationMinutes,
+      includeCreatorAsParticipant,
     });
     setLocationName('');
     setInvitesText('');
+    setEarlyNotificationMinutes(0);
+    setIncludeCreatorAsParticipant(true);
     setShowCreateForm(false);
   };
 
@@ -321,6 +333,9 @@ export function EventsFeedPanel({
           {s.status === 'scheduled' && s.scheduledStartAt
             ? `${formatRelativeEventTime(s.scheduledStartAt)} • ${effDate.toLocaleString()}`
             : effDate.toLocaleString()}
+          {s.earlyNotificationMinutes && s.earlyNotificationMinutes > 0
+            ? ` • 🔔 ${s.earlyNotificationMinutes}m early`
+            : ''}
           {s.visibility === 'public_event'
             ? ` • Event (${s.participantIds.length} joined)`
             : ''}
@@ -547,6 +562,35 @@ export function EventsFeedPanel({
             <View style={styles.switchRow}>
               <Text style={styles.fieldLabel}>Public Event (invite teammates)</Text>
               <Switch value={isPublicEvent} onValueChange={setIsPublicEvent} />
+            </View>
+            <View style={styles.switchRow}>
+              <Text style={styles.fieldLabel}>Include me as participant (auto-start)</Text>
+              <Switch
+                value={includeCreatorAsParticipant}
+                onValueChange={setIncludeCreatorAsParticipant}
+              />
+            </View>
+            <Text style={styles.fieldLabel}>Early Notification &amp; Tracking Window</Text>
+            <View style={styles.activityRow}>
+              {EARLY_NOTIFICATION_OPTIONS.map((mins) => (
+                <TouchableOpacity
+                  key={mins}
+                  style={[
+                    styles.activityChip,
+                    earlyNotificationMinutes === mins && styles.activityChipActive,
+                  ]}
+                  onPress={() => setEarlyNotificationMinutes(mins)}
+                >
+                  <Text
+                    style={[
+                      styles.activityChipText,
+                      earlyNotificationMinutes === mins && styles.activityChipTextActive,
+                    ]}
+                  >
+                    {mins === 0 ? 'Off' : `${mins}m early`}
+                  </Text>
+                </TouchableOpacity>
+              ))}
             </View>
             {isPublicEvent && (
               <TextInput

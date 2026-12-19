@@ -306,6 +306,8 @@ export interface TrackingSession {
   participantIds: string[];
   scheduledStartAt?: string;
   scheduledEndAt?: string;
+  /** Optional early notification lead time in minutes (5, 15, 30, or 60) that also extends the tracking window start earlier while keeping scheduledStartAt as the game start time. */
+  earlyNotificationMinutes?: EarlyNotificationMinutes;
   startedAt: string;
   endedAt?: string;
   verifiedChecksums?: Record<string, SessionChecksumRecord>;
@@ -325,6 +327,37 @@ export interface TrackingSession {
 }
 
 export const SESSION_TAG_STARRED = 'starred' as const;
+
+export type EarlyNotificationMinutes = 0 | 5 | 15 | 30 | 60;
+export const EARLY_NOTIFICATION_OPTIONS: readonly EarlyNotificationMinutes[] = [
+  0, 5, 15, 30, 60,
+] as const;
+
+export function normalizeEarlyNotificationMinutes(
+  raw: unknown,
+): EarlyNotificationMinutes {
+  const n = Number(raw);
+  if (n === 5 || n === 15 || n === 30 || n === 60) return n;
+  return 0;
+}
+
+/**
+ * Returns the epoch ms at which tracking data is allowed to begin for a session.
+ * When `earlyNotificationMinutes` is set (5/15/30/60), this extends the tracking
+ * window earlier by that duration while preserving `scheduledStartAt` as the game start time.
+ */
+export function getSessionTrackingWindowStartMs(session: {
+  scheduledStartAt?: string;
+  startedAt?: string;
+  earlyNotificationMinutes?: number;
+}): number | null {
+  const baseIso = session.scheduledStartAt ?? session.startedAt;
+  if (!baseIso) return null;
+  const baseMs = Date.parse(baseIso);
+  if (!Number.isFinite(baseMs)) return null;
+  const earlyMin = normalizeEarlyNotificationMinutes(session.earlyNotificationMinutes);
+  return baseMs - earlyMin * 60_000;
+}
 
 export interface SessionFeedQuery {
   scope?: SessionFilterScope;
@@ -434,6 +467,7 @@ export interface UpdateSessionRequest {
   sampleRateHz?: number;
   scheduledStartAt?: string | null;
   scheduledEndAt?: string | null;
+  earlyNotificationMinutes?: EarlyNotificationMinutes | null;
   startedAt?: string;
   endedAt?: string | null;
   deviceProfileIds?: string[];
@@ -580,6 +614,8 @@ export interface EventPreview {
   participantCount: number;
   scheduledStartAt?: string;
   scheduledEndAt?: string;
+  /** Optional early notification lead time in minutes (5, 15, 30, or 60) that also extends the tracking window start earlier while keeping scheduledStartAt as the game start time. */
+  earlyNotificationMinutes?: EarlyNotificationMinutes;
   startedAt: string;
 }
 
@@ -2394,6 +2430,8 @@ export interface PublicShareSessionSummary {
   participantIds: string[];
   scheduledStartAt?: string;
   scheduledEndAt?: string;
+  /** Optional early notification lead time in minutes (5, 15, 30, or 60) that also extends the tracking window start earlier while keeping scheduledStartAt as the game start time. */
+  earlyNotificationMinutes?: EarlyNotificationMinutes;
   startedAt: string;
   endedAt?: string;
   scoreboard?: SessionScoreboard;

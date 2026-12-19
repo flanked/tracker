@@ -3,6 +3,7 @@ import {
   ACTIVITY_TYPES,
   canUserClaimTracker,
   DEFAULT_SPEED_WINDOW_SECONDS,
+  EARLY_NOTIFICATION_OPTIONS,
   formatGenderLabel,
   formatRelativeEventTime,
   formatSourceLabel,
@@ -17,12 +18,14 @@ import {
   isUserPartOfSession,
   MAX_LIVE_POSITION_USERS,
   MINIMUM_USER_AGE_YEARS,
+  normalizeEarlyNotificationMinutes,
   PREFERRED_TRACKING_DEVICE_OPTIONS,
   PREFERRED_UPDATE_RATE_OPTIONS,
   selectPrioritizedLiveParticipants,
   TRACK_COLORS,
   type ActivityType,
   type DeviceProfile,
+  type EarlyNotificationMinutes,
   type EventPreview,
   type FollowedUserEventsResponse,
   type MapLayerMode,
@@ -482,6 +485,9 @@ function PortalApp() {
   const [eventSampleHz, setEventSampleHz] = useState(1);
   const [eventScheduledStart, setEventScheduledStart] = useState('');
   const [eventDurationMinutes, setEventDurationMinutes] = useState(60);
+  const [eventEarlyNotificationMinutes, setEventEarlyNotificationMinutes] =
+    useState<EarlyNotificationMinutes>(0);
+  const [eventIncludeCreator, setEventIncludeCreator] = useState(true);
   const [eventInvitesText, setEventInvitesText] = useState('');
   const [additionalInviteEmail, setAdditionalInviteEmail] = useState('');
 
@@ -494,6 +500,9 @@ function PortalApp() {
     useState<ActivityType>('running');
   const [editEventStart, setEditEventStart] = useState('');
   const [editEventEnd, setEditEventEnd] = useState('');
+  const [editEventEarlyMinutes, setEditEventEarlyMinutes] =
+    useState<EarlyNotificationMinutes>(0);
+  const [participantActionBusy, setParticipantActionBusy] = useState(false);
   const [editEventError, setEditEventError] = useState<string | null>(null);
   const [editEventBusy, setEditEventBusy] = useState(false);
   const [confirmDeleteEvent, setConfirmDeleteEvent] = useState(false);
@@ -1183,11 +1192,15 @@ function PortalApp() {
         invitedEmails,
         scheduledStartAt,
         scheduledEndAt,
+        earlyNotificationMinutes: eventEarlyNotificationMinutes,
+        includeCreatorAsParticipant: eventIncludeCreator,
       });
       setShowEventForm(false);
       setEventLocationName('');
       setEventInvitesText('');
       setEventScheduledStart('');
+      setEventEarlyNotificationMinutes(0);
+      setEventIncludeCreator(true);
       await loadSessions(token);
       if (res.session.status === 'scheduled') {
         setStatusMessage(`Scheduled upcoming event "${res.session.locationName}".`);
@@ -1278,6 +1291,9 @@ function PortalApp() {
     setEditEventEnd(
       toDateTimeLocalValue(session.scheduledEndAt ?? session.endedAt),
     );
+    setEditEventEarlyMinutes(
+      normalizeEarlyNotificationMinutes(session.earlyNotificationMinutes),
+    );
     setEditEventError(null);
     setConfirmDeleteEvent(startInDeleteConfirm);
   };
@@ -1317,6 +1333,7 @@ function PortalApp() {
         activityType: editEventActivity,
         scheduledStartAt,
         scheduledEndAt,
+        earlyNotificationMinutes: editEventEarlyMinutes,
       });
       setSessions((prev) =>
         prev
@@ -2429,6 +2446,23 @@ function PortalApp() {
                     onChange={(e) => setEditEventEnd(e.target.value)}
                   />
                 </label>
+                <label className="field-label">
+                  Early Notification &amp; Tracking Window
+                  <select
+                    value={editEventEarlyMinutes}
+                    onChange={(e) =>
+                      setEditEventEarlyMinutes(
+                        Number(e.target.value) as EarlyNotificationMinutes,
+                      )
+                    }
+                  >
+                    {EARLY_NOTIFICATION_OPTIONS.map((mins) => (
+                      <option key={mins} value={mins}>
+                        {mins === 0 ? 'Off (at game start)' : `${mins} min early`}
+                      </option>
+                    ))}
+                  </select>
+                </label>
 
                 {editEventError && (
                   <div className="error-box">{editEventError}</div>
@@ -2577,6 +2611,10 @@ function PortalApp() {
           setEventScheduledStart={setEventScheduledStart}
           eventDurationMinutes={eventDurationMinutes}
           setEventDurationMinutes={setEventDurationMinutes}
+          eventEarlyNotificationMinutes={eventEarlyNotificationMinutes}
+          setEventEarlyNotificationMinutes={setEventEarlyNotificationMinutes}
+          eventIncludeCreator={eventIncludeCreator}
+          setEventIncludeCreator={setEventIncludeCreator}
           eventInvitesText={eventInvitesText}
           setEventInvitesText={setEventInvitesText}
           onCreateEvent={handleCreateEvent}
@@ -2643,12 +2681,19 @@ function PortalApp() {
                     <strong>{detail.session.ownerDisplayName}</strong> • Device:{' '}
                     <strong>{detail.session.deviceMetadata.deviceName}</strong> (
                     {formatSourceLabel(detail.session.deviceMetadata.sourceType)}) •{' '}
-                    Started {new Date(detail.session.startedAt).toLocaleString()}
+                    {detail.session.scheduledStartAt
+                      ? `Game Start: ${new Date(detail.session.scheduledStartAt).toLocaleString()}`
+                      : `Started ${new Date(detail.session.startedAt).toLocaleString()}`}
+                    {detail.session.earlyNotificationMinutes &&
+                    detail.session.earlyNotificationMinutes > 0
+                      ? ` • 🔔 ${detail.session.earlyNotificationMinutes}m early tracking`
+                      : ''}
                   </div>
                 </div>
 
                 <div className="header-actions">
                   {detail.session.status === 'active' &&
+                    detail.session.participantIds.includes(user.id) &&
                     !locallyStoppedSessionIds[detail.session.id] && (
                       <label className="follow-toggle">
                         <input
@@ -2661,28 +2706,66 @@ function PortalApp() {
                     )}
 
                   {detail.session.status === 'active' &&
-                    (locallyStoppedSessionIds[detail.session.id] ? (
-                      <>
-                        <span className="pill upcoming">⏸ Stopped Locally</span>
-                        <button
-                          type="button"
-                          className="btn-primary"
-                          title="Resume live tracking updates until this event completes"
-                          onClick={() => handleResumeTrackingLocally(detail.session)}
-                        >
-                          ▶ Resume
-                        </button>
-                      </>
-                    ) : (
+                    (detail.session.participantIds.includes(user.id) &&
+                    !locallyStoppedSessionIds[detail.session.id] ? (
                       <button
                         type="button"
                         className="btn-warn"
                         title="Stop tracking locally without ending the event for other participants"
                         onClick={() => handleStopTrackingLocally(detail.session.id)}
                       >
-                        Stop
+                        Stop Tracking
                       </button>
-                    ))}
+                    ) : detail.session.ownerUserId === user.id ||
+                      isSuperuser(user) ||
+                      detail.session.participantIds.includes(user.id) ? (
+                      <button
+                        type="button"
+                        className="btn-primary"
+                        disabled={participantActionBusy}
+                        title={
+                          detail.session.participantIds.includes(user.id)
+                            ? 'Start/resume live tracking updates until this event completes'
+                            : 'Join this event as a participant and start live tracking'
+                        }
+                        onClick={() => {
+                          if (!token) return;
+                          const sess = detail.session;
+                          if (!sess.participantIds.includes(user.id)) {
+                            setParticipantActionBusy(true);
+                            void webApi
+                              .joinSessionAsParticipant(token, sess.id)
+                              .then((res) => {
+                                setSessions((prev) =>
+                                  prev.map((s) =>
+                                    s.id === res.session.id ? res.session : s,
+                                  ),
+                                );
+                                setDetail((prev) =>
+                                  prev ? { ...prev, session: res.session } : prev,
+                                );
+                                handleResumeTrackingLocally(res.session);
+                                void webApi
+                                  .getSessionDetail(token, sess.id)
+                                  .then((fresh) => setDetail(fresh))
+                                  .catch(() => {});
+                              })
+                              .catch((err) =>
+                                setStatusMessage(
+                                  err instanceof Error
+                                    ? err.message
+                                    : 'Unable to join event as participant',
+                                ),
+                              )
+                              .finally(() => setParticipantActionBusy(false));
+                          } else {
+                            handleResumeTrackingLocally(sess);
+                          }
+                        }}
+                      >
+                        ▶ Start Tracking
+                      </button>
+                    ) : null)}
 
                   {detail.session.status === 'scheduled' &&
                     (detail.session.ownerUserId === user.id ||
@@ -2965,12 +3048,58 @@ function PortalApp() {
                 <aside className="inspector-column">
                   <div className="participants-card">
                     <div className="participants-header">
-                      <strong>Participants ({detail.tracks.length})</strong>
-                      {selectedTrack && (
-                        <span className="viewing-pill">
-                          Viewing: {selectedTrack.firstName}
-                        </span>
-                      )}
+                      <strong>Participants ({detail.session.participantIds.length})</strong>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        {detail.session.participantIds.includes(user.id) && (
+                          <button
+                            type="button"
+                            className="btn-danger-outline btn-compact"
+                            disabled={participantActionBusy}
+                            title={
+                              detail.session.ownerUserId === user.id
+                                ? 'Remove yourself from participants (you will remain host and will not auto-start tracking)'
+                                : 'Remove yourself from this event'
+                            }
+                            onClick={() => {
+                              if (!token) return;
+                              setParticipantActionBusy(true);
+                              void webApi
+                                .removeSessionParticipant(token, detail.session.id, user.id)
+                                .then((res) => {
+                                  setSessions((prev) =>
+                                    prev.map((s) =>
+                                      s.id === res.session.id ? res.session : s,
+                                    ),
+                                  );
+                                  setDetail((prev) =>
+                                    prev ? { ...prev, session: res.session } : prev,
+                                  );
+                                  handleStopTrackingLocally(detail.session.id);
+                                  setStatusMessage(
+                                    detail.session.ownerUserId === user.id
+                                      ? 'Removed yourself from participants (still hosting event).'
+                                      : 'Removed yourself from event participants.',
+                                  );
+                                })
+                                .catch((err) =>
+                                  setStatusMessage(
+                                    err instanceof Error
+                                      ? err.message
+                                      : 'Unable to leave event',
+                                  ),
+                                )
+                                .finally(() => setParticipantActionBusy(false));
+                            }}
+                          >
+                            Leave
+                          </button>
+                        )}
+                        {selectedTrack && (
+                          <span className="viewing-pill">
+                            Viewing: {selectedTrack.firstName}
+                          </span>
+                        )}
+                      </div>
                     </div>
 
                     <div className="participant-avatar-grid">
@@ -3073,6 +3202,52 @@ function PortalApp() {
                                 {track.firstName}
                               </span>
                             </button>
+                            {!isTracker &&
+                              (detail.session.ownerUserId === user.id ||
+                                isSuperuser(user)) &&
+                              detail.session.participantIds.includes(track.userId) && (
+                                <button
+                                  type="button"
+                                  className="btn-danger-outline btn-compact"
+                                  style={{ fontSize: 10, padding: '1px 6px', marginTop: 2 }}
+                                  disabled={participantActionBusy}
+                                  title={`Remove ${track.displayName} from participants`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (!token) return;
+                                    setParticipantActionBusy(true);
+                                    void webApi
+                                      .removeSessionParticipant(
+                                        token,
+                                        detail.session.id,
+                                        track.userId,
+                                      )
+                                      .then((res) => {
+                                        setSessions((prev) =>
+                                          prev.map((s) =>
+                                            s.id === res.session.id ? res.session : s,
+                                          ),
+                                        );
+                                        setDetail((prev) =>
+                                          prev ? { ...prev, session: res.session } : prev,
+                                        );
+                                        setStatusMessage(
+                                          `Removed ${track.displayName} from event participants.`,
+                                        );
+                                      })
+                                      .catch((err) =>
+                                        setStatusMessage(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Unable to remove participant',
+                                        ),
+                                      )
+                                      .finally(() => setParticipantActionBusy(false));
+                                  }}
+                                >
+                                  Remove
+                                </button>
+                              )}
                           </div>
                         );
                       })}

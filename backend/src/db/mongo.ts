@@ -61,6 +61,7 @@ export interface SessionDocument {
   participantIds: string[];
   scheduledStartAt?: Date;
   scheduledEndAt?: Date;
+  earlyNotificationMinutes?: number;
   startedAt: Date;
   endedAt?: Date;
   updatedAt: Date;

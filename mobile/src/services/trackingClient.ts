@@ -10,6 +10,7 @@ import {
   DeleteSessionResponse,
   DeviceProfile,
   DeviceProfileWithTokenResponse,
+  EarlyNotificationMinutes,
   EventPreview,
   FollowedUserEventsResponse,
   GeofenceAlertEvent,
@@ -166,6 +167,8 @@ export class TrackingClient {
     endedAt?: string;
     scheduledStartAt?: string;
     scheduledEndAt?: string;
+    earlyNotificationMinutes?: EarlyNotificationMinutes;
+    includeCreatorAsParticipant?: boolean;
     status?: SessionStatus;
   }): Promise<TrackingSession> {
     const res = await this.jsonFetch<{ session: TrackingSession }>(
@@ -189,6 +192,25 @@ export class TrackingClient {
   async stopSession(sessionId: string): Promise<TrackingSession> {
     const res = await this.jsonFetch<{ session: TrackingSession }>(
       `/api/v1/sessions/${encodeURIComponent(sessionId)}/stop`,
+      { method: 'POST', body: JSON.stringify({}) },
+    );
+    return res.session;
+  }
+
+  async removeSessionParticipant(
+    sessionId: string,
+    participantUserId: string,
+  ): Promise<TrackingSession> {
+    const res = await this.jsonFetch<{ session: TrackingSession }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/participants/${encodeURIComponent(participantUserId)}`,
+      { method: 'DELETE' },
+    );
+    return res.session;
+  }
+
+  async joinSessionAsParticipant(sessionId: string): Promise<TrackingSession> {
+    const res = await this.jsonFetch<{ session: TrackingSession }>(
+      `/api/v1/sessions/${encodeURIComponent(sessionId)}/participants/self`,
       { method: 'POST', body: JSON.stringify({}) },
     );
     return res.session;
