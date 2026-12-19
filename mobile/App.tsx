@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AppState,
+  BackHandler,
   Linking,
   StyleSheet,
   Text,
@@ -402,6 +403,18 @@ export default function App() {
     setSessionDetail(null);
     setIsLiveMode(false);
   }, []);
+
+  // Android hardware/gesture Back button closes an opened session and returns to the feed
+  useEffect(() => {
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (activeTab === 'events' && selectedSessionIdRef.current) {
+        handleCloseSession();
+        return true;
+      }
+      return false;
+    });
+    return () => sub.remove();
+  }, [activeTab, handleCloseSession]);
 
   const handleQuerySessions = useCallback(
     async (query: SessionFeedQuery): Promise<SessionFeedResponse> => {

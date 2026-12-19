@@ -517,7 +517,7 @@ function PortalApp() {
     setFeedRefreshKey((k) => k + 1);
   }, []);
 
-  const handleCloseSession = useCallback(() => {
+  const closeSessionStateOnly = useCallback(() => {
     if (selectedIdRef.current) {
       socketCtrlRef.current?.unsubscribeLive(selectedIdRef.current);
     }
@@ -527,6 +527,40 @@ function PortalApp() {
     setIsLiveMode(false);
     setClaimError(null);
   }, []);
+
+  const handleCloseSession = useCallback(() => {
+    closeSessionStateOnly();
+    const state = window.history.state as { trackingSessionId?: string } | null;
+    if (state?.trackingSessionId) {
+      window.history.back();
+    }
+  }, [closeSessionStateOnly]);
+
+  // Sync open session with browser history so the browser Back button exits back to the feed
+  useEffect(() => {
+    const state = window.history.state as { trackingSessionId?: string } | null;
+    if (selectedId && state?.trackingSessionId !== selectedId) {
+      window.history.pushState(
+        { ...(state ?? {}), trackingSessionId: selectedId },
+        '',
+        window.location.href,
+      );
+    }
+  }, [selectedId]);
+
+  useEffect(() => {
+    const onPopState = (event: PopStateEvent) => {
+      const state = event.state as { trackingSessionId?: string } | null;
+      const historySid = state?.trackingSessionId ?? null;
+      if (!historySid && selectedIdRef.current) {
+        closeSessionStateOnly();
+      } else if (historySid && historySid !== selectedIdRef.current) {
+        setSelectedId(historySid);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [closeSessionStateOnly]);
 
   const handleToggleStarSession = useCallback(
     async (session: TrackingSession) => {
