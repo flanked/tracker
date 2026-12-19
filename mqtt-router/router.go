@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"strings"
 	"sync"
@@ -57,11 +58,12 @@ type cachedItem[T any] struct {
 }
 
 type RouterStats struct {
-	ReceivedMessages int64            `json:"receivedMessages"`
-	RoutedPoints     int64            `json:"routedPoints"`
-	UnmatchedPoints  int64            `json:"unmatchedPoints"`
-	RejectedPoints   int64            `json:"rejectedPoints"`
-	Batcher          BulkBatcherStats `json:"batcher"`
+	ReceivedMessages  int64            `json:"receivedMessages"`
+	RoutedPoints      int64            `json:"routedPoints"`
+	ScoreboardUpdates int64            `json:"scoreboardUpdates"`
+	UnmatchedPoints   int64            `json:"unmatchedPoints"`
+	RejectedPoints    int64            `json:"rejectedPoints"`
+	Batcher           BulkBatcherStats `json:"batcher"`
 }
 
 // SessionRouter routes MQTT messages from `devicetracking/<deviceId>[/<trackerId>]`
@@ -78,10 +80,11 @@ type SessionRouter struct {
 	userSessCache   map[string]cachedItem[[]SessionDoc]
 	knownTrackers   map[string]bool // "sessionId:trackerId"
 
-	receivedMessages atomic.Int64
-	routedPoints     atomic.Int64
-	unmatchedPoints  atomic.Int64
-	rejectedPoints   atomic.Int64
+	receivedMessages  atomic.Int64
+	routedPoints      atomic.Int64
+	scoreboardUpdates atomic.Int64
+	unmatchedPoints   atomic.Int64
+	rejectedPoints    atomic.Int64
 }
 
 func NewSessionRouter(db *mongo.Database, batcher *BulkBatcher, cacheTTL time.Duration) *SessionRouter {
@@ -119,9 +122,68 @@ func (r *SessionRouter) HandleMessage(topic string, payload []byte) {
 			topicTrackerID = strings.TrimSpace(parts[2])
 		}
 		r.handleDeviceTracking(deviceID, topicTrackerID, payload)
+	case "session":
+		if len(parts) >= 3 && parts[2] == "scoreboard" {
+			sessionID := strings.TrimSpace(parts[1])
+			r.handleScoreboardUpdate(sessionID, payload)
+		} else {
+			r.rejectedPoints.Add(1)
+		}
 	default:
 		r.rejectedPoints.Add(1)
 	}
+}
+
+// handleScoreboardUpdate persists incoming scoreboard updates from
+// `session/<sessionId>/scoreboard` directly onto the matching session document.
+// Authorization is intentionally delegated to the MQTT broker.
+func (r *SessionRouter) handleScoreboardUpdate(sessionID string, payload []byte) {
+	oid, err := primitive.ObjectIDFromHex(sessionID)
+	if err != nil {
+		log.Printf("[router] invalid sessionId in scoreboard topic (%q): %v", sessionID, err)
+		r.rejectedPoints.Add(1)
+		return
+	}
+
+	var raw map[string]any
+	if err := json.Unmarshal(payload, &raw); err != nil || raw == nil {
+		log.Printf("[router] invalid JSON scoreboard payload for session %s: %v", sessionID, err)
+		r.rejectedPoints.Add(1)
+		return
+	}
+
+	// Support either a direct SessionScoreboard JSON object or a { "scoreboard": { ... } } envelope.
+	scoreboardDoc := raw
+	if nested, ok := raw["scoreboard"].(map[string]any); ok && nested != nil {
+		scoreboardDoc = nested
+	}
+
+	now := time.Now().UTC()
+	if _, hasUpdatedAt := scoreboardDoc["updatedAt"]; !hasUpdatedAt {
+		scoreboardDoc["updatedAt"] = now.Format(time.RFC3339Nano)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	res, err := r.db.Collection("sessions").UpdateOne(
+		ctx,
+		bson.M{"_id": oid},
+		bson.M{"$set": bson.M{
+			"scoreboard": scoreboardDoc,
+			"updatedAt":  now,
+		}},
+	)
+	if err != nil {
+		log.Printf("[router] failed to save scoreboard for session %s: %v", sessionID, err)
+		r.rejectedPoints.Add(1)
+		return
+	}
+	if res.MatchedCount == 0 {
+		r.unmatchedPoints.Add(1)
+		return
+	}
+	r.scoreboardUpdates.Add(1)
 }
 
 func (r *SessionRouter) handleUserTracking(userID string, payload []byte) {
@@ -591,10 +653,11 @@ func mapSourceToSourceType(source, fallback string) string {
 
 func (r *SessionRouter) Stats() RouterStats {
 	return RouterStats{
-		ReceivedMessages: r.receivedMessages.Load(),
-		RoutedPoints:     r.routedPoints.Load(),
-		UnmatchedPoints:  r.unmatchedPoints.Load(),
-		RejectedPoints:   r.rejectedPoints.Load(),
-		Batcher:          r.batcher.Stats(),
+		ReceivedMessages:  r.receivedMessages.Load(),
+		RoutedPoints:      r.routedPoints.Load(),
+		ScoreboardUpdates: r.scoreboardUpdates.Load(),
+		UnmatchedPoints:   r.unmatchedPoints.Load(),
+		RejectedPoints:    r.rejectedPoints.Load(),
+		Batcher:           r.batcher.Stats(),
 	}
 }

@@ -12,12 +12,16 @@ import {
   encodeUserTrackPointJson,
   MQTT_RETRY_INITIAL_MS,
   MQTT_RETRY_MAX_MS,
+  parseSessionScoreboardMqttMessage,
+  parseSessionScoreboardTopic,
   parseSessionStateMqttMessage,
   parseSessionStateTopic,
   resolveMobileMqttCandidates,
+  sessionScoreboardTopic,
   sessionStateTopic,
   userTrackingTopic,
   type MqttTransportCandidate,
+  type SessionScoreboard,
   type SessionStateMqttMessage,
   type TelemetryIngestPayload,
 } from '@tracking/shared';
@@ -141,6 +145,8 @@ export class MobileMqttTrackingClient {
   private pendingPubAcks = new Map<number, PendingPubAck>();
   private desiredSessionIds = new Set<string>();
   private activeSubscribedSessionIds = new Set<string>();
+  private desiredScoreboardSessionIds = new Set<string>();
+  private activeSubscribedScoreboardSessionIds = new Set<string>();
 
   private candidates: MqttTransportCandidate[] = [];
   private currentUserId = '';
@@ -148,6 +154,7 @@ export class MobileMqttTrackingClient {
   private onStatusChange?: (connected: boolean, transportLabel?: string) => void;
   private onPubAck?: (timestampMs: number, packetId: number) => void;
   private onSessionState?: (msg: SessionStateMqttMessage) => void;
+  private onSessionScoreboard?: (sessionId: string, scoreboard: SessionScoreboard) => void;
 
   get isConnected(): boolean {
     return this.connected && this.transport !== null;
@@ -166,6 +173,7 @@ export class MobileMqttTrackingClient {
     onStatusChange?: (connected: boolean, transportLabel?: string) => void;
     onPubAck?: (timestampMs: number, packetId: number) => void;
     onSessionState?: (msg: SessionStateMqttMessage) => void;
+    onSessionScoreboard?: (sessionId: string, scoreboard: SessionScoreboard) => void;
   }): void {
     this.disconnect();
     this.stopped = false;
@@ -182,6 +190,7 @@ export class MobileMqttTrackingClient {
     this.onStatusChange = opts.onStatusChange;
     this.onPubAck = opts.onPubAck;
     this.onSessionState = opts.onSessionState;
+    this.onSessionScoreboard = opts.onSessionScoreboard;
     void this.openWithFallback();
   }
 
@@ -246,21 +255,94 @@ export class MobileMqttTrackingClient {
     }
   }
 
+  /**
+   * Synchronizes MQTT QoS 0 subscriptions to `session/<sessionId>/scoreboard`
+   * for the currently open session(s).
+   */
+  syncScoreboardSubscriptions(sessionIds: string[]): void {
+    const nextDesired = new Set(
+      sessionIds
+        .map((id) => id.trim())
+        .filter((id) => Boolean(id) && !id.startsWith('local-')),
+    );
+    const toSubscribe: string[] = [];
+    const toUnsubscribe: string[] = [];
+
+    for (const id of nextDesired) {
+      if (!this.activeSubscribedScoreboardSessionIds.has(id)) {
+        toSubscribe.push(id);
+      }
+    }
+    for (const id of this.activeSubscribedScoreboardSessionIds) {
+      if (!nextDesired.has(id)) {
+        toUnsubscribe.push(id);
+      }
+    }
+
+    this.desiredScoreboardSessionIds = nextDesired;
+    if (!this.isConnected || !this.transport) return;
+
+    if (toSubscribe.length > 0) {
+      try {
+        const pkt = encodeMqtt311Subscribe({
+          packetId: this.allocatePacketId(),
+          topics: toSubscribe.map((id) => ({
+            topic: sessionScoreboardTopic(id),
+            qos: 0,
+          })),
+        });
+        this.transport.send(pkt);
+        for (const id of toSubscribe) {
+          this.activeSubscribedScoreboardSessionIds.add(id);
+        }
+      } catch {
+        // Will re-subscribe on reconnect
+      }
+    }
+
+    if (toUnsubscribe.length > 0) {
+      try {
+        const pkt = encodeMqtt311Unsubscribe({
+          packetId: this.allocatePacketId(),
+          topics: toUnsubscribe.map((id) => sessionScoreboardTopic(id)),
+        });
+        this.transport.send(pkt);
+        for (const id of toUnsubscribe) {
+          this.activeSubscribedScoreboardSessionIds.delete(id);
+        }
+      } catch {
+        // Ignore unsubscribe send error
+      }
+    }
+  }
+
   private flushSessionSubscriptions(): void {
     this.activeSubscribedSessionIds.clear();
-    if (!this.isConnected || !this.transport || this.desiredSessionIds.size === 0) return;
-    const ids = Array.from(this.desiredSessionIds);
+    this.activeSubscribedScoreboardSessionIds.clear();
+    if (!this.isConnected || !this.transport) return;
+
+    const topics: Array<{ topic: string; qos: 0 | 1 }> = [];
+    const stateIds = Array.from(this.desiredSessionIds);
+    const sbIds = Array.from(this.desiredScoreboardSessionIds);
+    for (const id of stateIds) {
+      topics.push({ topic: sessionStateTopic(id), qos: 0 });
+    }
+    for (const id of sbIds) {
+      topics.push({ topic: sessionScoreboardTopic(id), qos: 0 });
+    }
+    if (topics.length === 0) return;
+
     try {
       const pkt = encodeMqtt311Subscribe({
         packetId: this.allocatePacketId(),
-        topics: ids.map((id) => ({
-          topic: sessionStateTopic(id),
-          qos: 0,
-        })),
+        topics,
       });
       this.transport.send(pkt);
-      for (const id of ids) {
+      for (const id of stateIds) {
         this.activeSubscribedSessionIds.add(id);
+      }
+      for (const id of sbIds) {
+        this.activeSubscribedScoreboardSessionIds.add(id);
       }
     } catch {
       // Will retry on next reconnect
@@ -287,6 +369,7 @@ export class MobileMqttTrackingClient {
     this.activeCandidate = null;
     this.rxBuffer = new Uint8Array(0);
     this.activeSubscribedSessionIds.clear();
+    this.activeSubscribedScoreboardSessionIds.clear();
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;
@@ -367,11 +450,24 @@ export class MobileMqttTrackingClient {
     }
 
     for (const pub of decoded.publishes) {
-      const sid = parseSessionStateTopic(pub.topic);
-      if (!sid) continue;
-      const parsed = parseSessionStateMqttMessage(pub.payloadText, sid);
-      if (parsed) {
-        this.onSessionState?.(parsed);
+      const stateSid = parseSessionStateTopic(pub.topic);
+      if (stateSid) {
+        const parsed = parseSessionStateMqttMessage(pub.payloadText, stateSid);
+        if (parsed) {
+          this.onSessionState?.(parsed);
+        }
+        continue;
+      }
+
+      const sbSid = parseSessionScoreboardTopic(pub.topic);
+      if (sbSid) {
+        const parsed = parseSessionScoreboardMqttMessage(pub.payloadText);
+        if (parsed) {
+          this.onSessionScoreboard?.(
+            sbSid,
+            parsed as unknown as SessionScoreboard,
+          );
+        }
       }
     }
   }
@@ -384,6 +480,7 @@ export class MobileMqttTrackingClient {
     this.activeCandidate = null;
     this.rxBuffer = new Uint8Array(0);
     this.activeSubscribedSessionIds.clear();
+    this.activeSubscribedScoreboardSessionIds.clear();
     if (this.keepAliveTimer) {
       clearInterval(this.keepAliveTimer);
       this.keepAliveTimer = null;

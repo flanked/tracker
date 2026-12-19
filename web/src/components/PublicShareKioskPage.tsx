@@ -13,7 +13,8 @@ import {
   type SessionParticipantTrack,
   type SessionScoreboard,
 } from '@tracking/shared';
-import { connectPublicShareSocket, webApi } from '../api';
+import { buildDeviceWsUrl, connectPublicShareSocket, webApi } from '../api';
+import { WebMqttSessionStateClient } from '../mqttClient';
 import { SessionMap, type MapLocateRequest } from './SessionMap';
 import { ScorebugWidget } from './ScorebugWidget';
 import { PrivateScoreboardPage } from './PrivateScoreboardPage';
@@ -172,6 +173,9 @@ export function PublicShareKioskPage({
   const [isLiveReplay, setIsLiveReplay] = useState(true);
 
   const socketRef = useRef<{ disconnect: () => void } | null>(null);
+  const mqttClientRef = useRef<WebMqttSessionStateClient>(
+    new WebMqttSessionStateClient(),
+  );
 
   const fetchSnapshot = useCallback(
     async (isInitial = false) => {
@@ -236,6 +240,7 @@ export function PublicShareKioskPage({
   useEffect(() => {
     if (isLocallyExpired && data && !errorState) {
       socketRef.current?.disconnect();
+      mqttClientRef.current.disconnect();
       setErrorState({
         message: 'This share link has expired.',
         reason: 'expired',
@@ -243,6 +248,42 @@ export function PublicShareKioskPage({
       });
     }
   }, [isLocallyExpired, data, errorState]);
+
+  // Subscribe to `session/<sessionId>/scoreboard` over MQTT for live scorebug updates
+  useEffect(() => {
+    if (!sessionId || errorState) {
+      mqttClientRef.current.disconnect();
+      return;
+    }
+
+    const client = mqttClientRef.current;
+    client.connect({
+      url: buildDeviceWsUrl(),
+      onSessionScoreboard: (incomingSessionId, scoreboard) => {
+        if (incomingSessionId !== sessionId) return;
+        setLastSyncedAt(new Date().toISOString());
+        setData((prev) => {
+          if (!prev) return prev;
+          const prevRev = prev.session.scoreboard?.revision ?? -1;
+          const nextRev = scoreboard.revision ?? 0;
+          if (nextRev < prevRev) return prev;
+          return {
+            ...prev,
+            session: {
+              ...prev.session,
+              scoreboard,
+              updatedAt: scoreboard.updatedAt ?? prev.session.updatedAt,
+            },
+          };
+        });
+      },
+    });
+    client.syncScoreboardSubscriptions([sessionId]);
+
+    return () => {
+      client.disconnect();
+    };
+  }, [sessionId, errorState]);
 
   // Live WebSocket stream for instant position & status updates
   useEffect(() => {

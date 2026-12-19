@@ -1,7 +1,9 @@
 import net from 'node:net';
 import {
   deviceConfigTopic,
+  sessionScoreboardTopic,
   sessionStateTopic,
+  type SessionScoreboard,
   type SessionStateMqttMessage,
   type SessionStateMqttStatus,
 } from '@tracking/shared';
@@ -300,5 +302,33 @@ export class MqttConfigPublisher {
     });
     this.socket.write(pkt);
     return { published: true, topic, payload };
+  }
+
+  /**
+   * Publishes a session scoreboard snapshot to `session/<sessionId>/scoreboard`
+   * so MQTT subscribers (web, mobile, public share links) receive live updates.
+   */
+  publishSessionScoreboard(
+    sessionId: string,
+    scoreboard: SessionScoreboard,
+  ): { published: boolean; topic: string } {
+    const topic = sessionScoreboardTopic(sessionId);
+    if (!this.connected || !this.socket || this.socket.destroyed) {
+      this.log?.warn(
+        { topic },
+        'Mosquitto client not connected; skipping session scoreboard publish',
+      );
+      return { published: false, topic };
+    }
+
+    const pkt = encodeMqttPublish({
+      protocolVersion: 4,
+      topic,
+      payload: JSON.stringify(scoreboard),
+      qos: 0,
+      retain: false,
+    });
+    this.socket.write(pkt);
+    return { published: true, topic };
   }
 }

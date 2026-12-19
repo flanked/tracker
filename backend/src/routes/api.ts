@@ -1730,6 +1730,10 @@ export function registerApiRoutes(
         parsed.data,
       );
       hub.broadcastSessionScoreboard(resolved.link.sessionId, scoreboard);
+      mqttConfigPublisher.publishSessionScoreboard(
+        resolved.link.sessionId,
+        scoreboard,
+      );
       return { scoreboard };
     } catch (err) {
       const msg =

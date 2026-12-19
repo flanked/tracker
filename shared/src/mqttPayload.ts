@@ -185,8 +185,40 @@ export function sessionStateTopic(sessionId: string): string {
 }
 
 export function parseSessionStateTopic(topic: string): string | null {
-  const match = /^session\/([^/]+)\/state$/.exec(topic.trim());
+  const match = /^\/?session\/([^/]+)\/state$/.exec(topic.trim());
   return match ? match[1] : null;
+}
+
+export function sessionScoreboardTopic(sessionId: string): string {
+  return `session/${sessionId.trim()}/scoreboard`;
+}
+
+export function parseSessionScoreboardTopic(topic: string): string | null {
+  const match = /^\/?session\/([^/]+)\/scoreboard$/.exec(topic.trim());
+  return match ? match[1] : null;
+}
+
+export function parseSessionScoreboardMqttMessage(
+  raw: string,
+): Record<string, unknown> | null {
+  try {
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object') return null;
+    const candidate =
+      obj.scoreboard && typeof obj.scoreboard === 'object'
+        ? (obj.scoreboard as Record<string, unknown>)
+        : obj;
+    if (
+      typeof candidate.mode !== 'string' ||
+      typeof candidate.homeScore !== 'number' ||
+      typeof candidate.awayScore !== 'number'
+    ) {
+      return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
 }
 
 export type SessionStateMqttStatus = 'active' | 'complete';

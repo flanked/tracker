@@ -350,6 +350,27 @@ function PortalApp() {
           setStatusMessage(`MQTT: "${label}" completed (${byLabel}).`);
         }
       },
+      onSessionScoreboard: (incomingSessionId, scoreboard) => {
+        setDetail((prev) => {
+          if (!prev || prev.session.id !== incomingSessionId) return prev;
+          const prevRev = prev.session.scoreboard?.revision ?? -1;
+          const nextRev = scoreboard.revision ?? 0;
+          if (nextRev < prevRev) return prev;
+          return {
+            ...prev,
+            session: {
+              ...prev.session,
+              scoreboard,
+              updatedAt: scoreboard.updatedAt ?? prev.session.updatedAt,
+            },
+          };
+        });
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === incomingSessionId ? { ...s, scoreboard } : s,
+          ),
+        );
+      },
     });
 
     return () => {
@@ -368,6 +389,15 @@ function PortalApp() {
       .map((s) => s.id);
     mqttClientRef.current.syncSessionStateSubscriptions(todayIds);
   }, [sessions, user, mqttConnected]);
+
+  // Subscribe to `session/<sessionId>/scoreboard` for the currently open session
+  useEffect(() => {
+    if (!user || !selectedId) {
+      mqttClientRef.current.syncScoreboardSubscriptions([]);
+      return;
+    }
+    mqttClientRef.current.syncScoreboardSubscriptions([selectedId]);
+  }, [selectedId, user, mqttConnected]);
 
   const handleStopTrackingLocally = useCallback((sessionId: string) => {
     setLocallyStoppedSessionIds((prev) => ({ ...prev, [sessionId]: true }));

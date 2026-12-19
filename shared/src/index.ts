@@ -2120,6 +2120,164 @@ export function hasActiveScoreboard(
   );
 }
 
+/**
+ * Pure deterministic scoreboard state reducer used by both the collaborative
+ * scorebug client (for direct MQTT publishing) and the backend API fallback.
+ */
+export function applyLocalScoreboardMutation(
+  current: SessionScoreboard,
+  mutation: ScoreboardMutationRequest,
+  nowIso: string = new Date().toISOString(),
+): SessionScoreboard {
+  const base: SessionScoreboard = {
+    ...current,
+    pointLog: [...(current.pointLog ?? [])],
+    raceOrder: [...(current.raceOrder ?? [])],
+    racePositionLog: [...(current.racePositionLog ?? [])],
+  };
+
+  const generateId = (): string => {
+    const g = globalThis as { crypto?: { randomUUID?: () => string } };
+    if (typeof g.crypto?.randomUUID === 'function') {
+      return g.crypto.randomUUID();
+    }
+    return `sb-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  };
+
+  const dedupePreserveOrder = (ids: string[] | undefined): string[] => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const raw of ids ?? []) {
+      const clean = raw.trim();
+      if (clean && !seen.has(clean)) {
+        seen.add(clean);
+        out.push(clean);
+      }
+    }
+    return out;
+  };
+
+  const recomputeTeamScores = () => {
+    let home = 0;
+    let away = 0;
+    for (const ev of base.pointLog) {
+      if (ev.team === 'home') home += ev.points;
+      else if (ev.team === 'away') away += ev.points;
+    }
+    base.homeScore = home;
+    base.awayScore = away;
+  };
+
+  switch (mutation.action) {
+    case 'add_point': {
+      const pts = Math.max(1, Math.min(100, Math.round(mutation.points)));
+      const pIds = dedupePreserveOrder(mutation.participantIds);
+      const ev: ScoreboardPointEvent = {
+        id: generateId(),
+        team: mutation.team === 'away' ? 'away' : 'home',
+        points: pts,
+        label: mutation.label.trim().slice(0, 60) || `+${pts}`,
+        period: mutation.period?.trim().slice(0, 40) || base.period,
+        timestamp: nowIso,
+        participantIds: pIds,
+        scorerUserId: pIds[0],
+        assistUserIds: pIds.slice(1),
+      };
+      base.pointLog.push(ev);
+      recomputeTeamScores();
+      break;
+    }
+
+    case 'update_point_participants': {
+      const idx = base.pointLog.findIndex((e) => e.id === mutation.eventId);
+      if (idx >= 0) {
+        const pIds = dedupePreserveOrder(mutation.participantIds);
+        base.pointLog[idx] = {
+          ...base.pointLog[idx],
+          participantIds: pIds,
+          scorerUserId: pIds[0],
+          assistUserIds: pIds.slice(1),
+        };
+      }
+      break;
+    }
+
+    case 'remove_point': {
+      base.pointLog = base.pointLog.filter((e) => e.id !== mutation.eventId);
+      recomputeTeamScores();
+      break;
+    }
+
+    case 'update_meta': {
+      if (typeof mutation.homeTeamName === 'string' && mutation.homeTeamName.trim()) {
+        base.homeTeamName = mutation.homeTeamName.trim().slice(0, 40);
+      }
+      if (typeof mutation.awayTeamName === 'string' && mutation.awayTeamName.trim()) {
+        base.awayTeamName = mutation.awayTeamName.trim().slice(0, 40);
+      }
+      if (typeof mutation.period === 'string' && mutation.period.trim()) {
+        base.period = mutation.period.trim().slice(0, 40);
+      }
+      break;
+    }
+
+    case 'set_race_order': {
+      base.raceOrder = dedupePreserveOrder(mutation.raceOrder);
+      if (
+        mutation.movedParticipantId &&
+        typeof mutation.fromPosition === 'number' &&
+        typeof mutation.toPosition === 'number' &&
+        mutation.fromPosition !== mutation.toPosition
+      ) {
+        const logItem: RacePositionChangeEvent = {
+          id: generateId(),
+          timestamp: nowIso,
+          participantId: mutation.movedParticipantId,
+          participantName:
+            mutation.movedParticipantName?.trim().slice(0, 80) ||
+            mutation.movedParticipantId,
+          fromPosition: Math.max(1, Math.round(mutation.fromPosition)),
+          toPosition: Math.max(1, Math.round(mutation.toPosition)),
+          overtakenParticipantId: mutation.overtakenParticipantId,
+          overtakenParticipantName: mutation.overtakenParticipantName?.trim().slice(0, 80),
+        };
+        base.racePositionLog.push(logItem);
+      }
+      break;
+    }
+
+    case 'remove_race_log': {
+      base.racePositionLog = base.racePositionLog.filter(
+        (e) => e.id !== mutation.eventId,
+      );
+      break;
+    }
+
+    case 'update_race_log_participant': {
+      const idx = base.racePositionLog.findIndex((e) => e.id === mutation.eventId);
+      if (idx >= 0) {
+        base.racePositionLog[idx] = {
+          ...base.racePositionLog[idx],
+          participantId: mutation.participantId.trim(),
+          participantName:
+            mutation.participantName.trim().slice(0, 80) ||
+            mutation.participantId.trim(),
+        };
+      }
+      break;
+    }
+
+    case 'reset_race_order': {
+      base.raceOrder = dedupePreserveOrder(mutation.raceOrder);
+      break;
+    }
+  }
+
+  base.revision = (base.revision ?? 0) + 1;
+  base.updatedAt = nowIso;
+  return base;
+}
+
 export interface PlayerScoreTally {
   userId: string;
   points: number;

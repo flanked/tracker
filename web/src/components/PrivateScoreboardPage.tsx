@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  applyLocalScoreboardMutation,
   computePlayerScoreTallies,
   computeSessionLeaderboardMetrics,
   createInitialScoreboard,
@@ -14,7 +15,8 @@ import {
   type SessionParticipantTrack,
   type SessionScoreboard,
 } from '@tracking/shared';
-import { connectPublicShareSocket, webApi } from '../api';
+import { buildDeviceWsUrl, connectPublicShareSocket, webApi } from '../api';
+import { WebMqttSessionStateClient } from '../mqttClient';
 import { ScorebugWidget } from './ScorebugWidget';
 
 interface PrivateScoreboardPageProps {
@@ -49,6 +51,7 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
   } | null>(null);
 
   const [wsConnected, setWsConnected] = useState(false);
+  const [mqttConnected, setMqttConnected] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -63,6 +66,9 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
   const [awayNameDraft, setAwayNameDraft] = useState('Away');
 
   const socketRef = useRef<{ disconnect: () => void } | null>(null);
+  const mqttClientRef = useRef<WebMqttSessionStateClient>(
+    new WebMqttSessionStateClient(),
+  );
 
   const fetchSnapshot = useCallback(
     async (isInitial = false) => {
@@ -113,6 +119,7 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
   useEffect(() => {
     if (isLocallyExpired && data && !errorState) {
       socketRef.current?.disconnect();
+      mqttClientRef.current.disconnect();
       setErrorState({
         message: 'This private scoreboard link has expired.',
         reason: 'expired',
@@ -120,6 +127,44 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
       });
     }
   }, [isLocallyExpired, data, errorState]);
+
+  // Subscribe to `session/<sessionId>/scoreboard` over MQTT so scorebug updates
+  // publish directly to the broker (persisted by mqtt-router) and sync live across clients.
+  useEffect(() => {
+    if (!sessionId || errorState) {
+      mqttClientRef.current.disconnect();
+      setMqttConnected(false);
+      return;
+    }
+
+    const client = mqttClientRef.current;
+    client.connect({
+      url: buildDeviceWsUrl(),
+      onStatusChange: setMqttConnected,
+      onSessionScoreboard: (incomingSessionId, incomingScoreboard) => {
+        if (incomingSessionId !== sessionId) return;
+        setData((prev) => {
+          if (!prev) return prev;
+          const prevRev = prev.session.scoreboard?.revision ?? -1;
+          const nextRev = incomingScoreboard.revision ?? 0;
+          if (nextRev < prevRev) return prev;
+          return {
+            ...prev,
+            session: {
+              ...prev.session,
+              scoreboard: incomingScoreboard,
+              updatedAt: incomingScoreboard.updatedAt ?? prev.session.updatedAt,
+            },
+          };
+        });
+      },
+    });
+    client.syncScoreboardSubscriptions([sessionId]);
+
+    return () => {
+      client.disconnect();
+    };
+  }, [sessionId, errorState]);
 
   // Real-time WebSocket stream so multiple scorekeepers collaborate seamlessly
   useEffect(() => {
@@ -305,6 +350,36 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
       setBusy(true);
       setActionError(null);
       try {
+        const nextScoreboard = applyLocalScoreboardMutation(scoreboard, mutation);
+
+        // Primary path: publish directly over MQTT to `session/<sessionId>/scoreboard`
+        // so mqtt-router saves the update to MongoDB and Mosquitto fans it out live.
+        if (
+          sessionId &&
+          mqttClientRef.current.isConnected &&
+          mqttClientRef.current.publishSessionScoreboard(sessionId, nextScoreboard)
+        ) {
+          setData((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  session: {
+                    ...prev.session,
+                    scoreboard: nextScoreboard,
+                    updatedAt: nextScoreboard.updatedAt ?? prev.session.updatedAt,
+                  },
+                }
+              : prev,
+          );
+          if (opts?.selectNewestPoint && nextScoreboard.pointLog.length > 0) {
+            const newest = nextScoreboard.pointLog[nextScoreboard.pointLog.length - 1];
+            setSelectedPointId(newest.id);
+          }
+          return;
+        }
+
+        // Fallback when MQTT socket is temporarily disconnected: persist via HTTP API
+        // (backend also publishes the update to `session/<sessionId>/scoreboard`).
         const res = await webApi.mutateSharedScoreboard(shareToken, mutation);
         setData((prev) =>
           prev
@@ -330,7 +405,7 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
         setBusy(false);
       }
     },
-    [shareToken],
+    [shareToken, sessionId, scoreboard],
   );
 
   const handleAddPoint = (team: ScoreboardTeamSide, points: number, label: string) => {
@@ -490,8 +565,8 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
           >
             ⏱ {formatCountdown(msRemaining)}
           </span>
-          <span className={wsConnected ? 'badge live' : 'badge'}>
-            {wsConnected ? '● LIVE SYNC' : '↻ RECONNECTING'}
+          <span className={mqttConnected || wsConnected ? 'badge live' : 'badge'}>
+            {mqttConnected ? '● MQTT LIVE' : wsConnected ? '● LIVE SYNC' : '↻ RECONNECTING'}
           </span>
           <button
             type="button"

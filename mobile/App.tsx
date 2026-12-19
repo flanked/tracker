@@ -15,6 +15,7 @@ import {
   getUpcomingSessionsOrdered,
   getUserInitials,
   GpsKalmanInterpolator,
+  hasActiveScoreboard,
   IMU_FUSION_TARGET_HZ,
   isSessionEnded,
   isSessionScheduledForToday,
@@ -823,6 +824,27 @@ export default function App() {
           }
         }
       },
+      onSessionScoreboard: (incomingSessionId, scoreboard) => {
+        setSessionDetail((prev) => {
+          if (!prev || prev.session.id !== incomingSessionId) return prev;
+          const prevRev = prev.session.scoreboard?.revision ?? -1;
+          const nextRev = scoreboard.revision ?? 0;
+          if (nextRev < prevRev) return prev;
+          return {
+            ...prev,
+            session: {
+              ...prev.session,
+              scoreboard,
+              updatedAt: scoreboard.updatedAt ?? prev.session.updatedAt,
+            },
+          };
+        });
+        setSessions((prev) =>
+          prev.map((s) =>
+            s.id === incomingSessionId ? { ...s, scoreboard } : s,
+          ),
+        );
+      },
     });
     void fifoManagerRef.current?.restoreFromSqlite(user.id);
     return () => {
@@ -847,6 +869,15 @@ export default function App() {
       .map((s) => s.id);
     mqttTrackingClientRef.current.syncSessionStateSubscriptions(todaySessionIds);
   }, [sessions, user, mqttConnected]);
+
+  // Subscribe over MQTT to `session/<sessionId>/scoreboard` for the currently open session
+  useEffect(() => {
+    if (!user || !selectedSessionId || selectedSessionId.startsWith('local-')) {
+      mqttTrackingClientRef.current.syncScoreboardSubscriptions([]);
+      return;
+    }
+    mqttTrackingClientRef.current.syncScoreboardSubscriptions([selectedSessionId]);
+  }, [selectedSessionId, user, mqttConnected]);
 
   const handleIncomingFixes = useCallback(async (payloads: TelemetryIngestPayload[]) => {
     const sess = activeSessionRef.current;
@@ -2418,7 +2449,41 @@ export default function App() {
           )}
 
           {activeTab === 'events' && selectedSessionId && (
-            <SessionMapPanel
+            <>
+              {hasActiveScoreboard(sessionDetail?.session.scoreboard) &&
+                sessionDetail?.session.scoreboard && (
+                  <View style={styles.mobileScorebugBar}>
+                    {sessionDetail.session.scoreboard.mode === 'racing' ? (
+                      <Text style={styles.mobileScorebugText} numberOfLines={1}>
+                        🏁 {sessionDetail.session.scoreboard.period}
+                        {'  •  '}
+                        {sessionDetail.session.scoreboard.raceOrder
+                          .slice(0, 3)
+                          .map((uid, idx) => {
+                            const track = sessionDetail.tracks.find((t) => t.userId === uid);
+                            const name = track?.displayName ?? uid;
+                            return `#${idx + 1} ${name}`;
+                          })
+                          .join('  •  ') || 'Race Order'}
+                      </Text>
+                    ) : (
+                      <Text style={styles.mobileScorebugText} numberOfLines={1}>
+                        {sessionDetail.session.scoreboard.homeTeamName}{' '}
+                        <Text style={styles.mobileScorebugScore}>
+                          {sessionDetail.session.scoreboard.homeScore}
+                        </Text>
+                        {' - '}
+                        <Text style={styles.mobileScorebugScore}>
+                          {sessionDetail.session.scoreboard.awayScore}
+                        </Text>{' '}
+                        {sessionDetail.session.scoreboard.awayTeamName}
+                        {'  •  '}
+                        {sessionDetail.session.scoreboard.period}
+                      </Text>
+                    )}
+                  </View>
+                )}
+              <SessionMapPanel
               currentUserId={user.id}
               isCurrentUserSuperuser={isSuperuser(user)}
               followingUserIds={following.map((f) => f.userId)}
@@ -2460,6 +2525,7 @@ export default function App() {
                 void refreshSocial();
               }}
             />
+            </>
           )}
 
           {activeTab === 'track' && (
@@ -2724,4 +2790,21 @@ const styles = StyleSheet.create({
   },
   tabLabel: { color: '#94a3b8', fontSize: 10, fontWeight: '700' },
   tabLabelActive: { color: '#38bdf8' },
+  mobileScorebugBar: {
+    backgroundColor: '#0f172a',
+    borderBottomWidth: 1,
+    borderBottomColor: '#1e293b',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    alignItems: 'center',
+  },
+  mobileScorebugText: {
+    color: '#e2e8f0',
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  mobileScorebugScore: {
+    color: '#38bdf8',
+    fontWeight: '800',
+  },
 });

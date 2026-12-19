@@ -81,9 +81,11 @@ func main() {
 	opts.OnConnect = func(c mqtt.Client) {
 		log.Printf("[mqtt-router] Connected to Mosquitto broker %s", brokerURL)
 		topics := map[string]byte{
-			"devicetracking/+":   1,
-			"devicetracking/+/+": 1,
-			"usertracking/+":     1,
+			"devicetracking/+":      1,
+			"devicetracking/+/+":    1,
+			"usertracking/+":        1,
+			"session/+/scoreboard":  1,
+			"/session/+/scoreboard": 1,
 		}
 		tok := c.SubscribeMultiple(topics, func(_ mqtt.Client, msg mqtt.Message) {
 			router.HandleMessage(msg.Topic(), msg.Payload())
@@ -91,7 +93,7 @@ func main() {
 		if tok.Wait() && tok.Error() != nil {
 			log.Printf("[mqtt-router] Subscribe failed: %v", tok.Error())
 		} else {
-			log.Printf("[mqtt-router] Subscribed to devicetracking/+, devicetracking/+/+, usertracking/+")
+			log.Printf("[mqtt-router] Subscribed to devicetracking/+, devicetracking/+/+, usertracking/+, session/+/scoreboard, /session/+/scoreboard")
 		}
 	}
 
