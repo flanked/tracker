@@ -1971,6 +1971,12 @@ export type ScoreboardMutationRequest =
       participantIds: string[];
     }
   | {
+      action: 'update_point_timestamp';
+      eventId: string;
+      timestamp: string;
+      period?: string;
+    }
+  | {
       action: 'remove_point';
       eventId: string;
     }
@@ -1999,6 +2005,11 @@ export type ScoreboardMutationRequest =
       eventId: string;
       participantId: string;
       participantName: string;
+    }
+  | {
+      action: 'update_race_log_timestamp';
+      eventId: string;
+      timestamp: string;
     }
   | {
       action: 'reset_race_order';
@@ -2202,6 +2213,28 @@ export function applyLocalScoreboardMutation(
       break;
     }
 
+    case 'update_point_timestamp': {
+      const idx = base.pointLog.findIndex((e) => e.id === mutation.eventId);
+      if (idx >= 0) {
+        const parsedMs = Date.parse(mutation.timestamp);
+        if (Number.isFinite(parsedMs)) {
+          const nextIso = new Date(parsedMs).toISOString();
+          base.pointLog[idx] = {
+            ...base.pointLog[idx],
+            timestamp: nextIso,
+            period:
+              typeof mutation.period === 'string' && mutation.period.trim()
+                ? mutation.period.trim().slice(0, 40)
+                : base.pointLog[idx].period,
+          };
+          base.pointLog.sort(
+            (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+          );
+        }
+      }
+      break;
+    }
+
     case 'remove_point': {
       base.pointLog = base.pointLog.filter((e) => e.id !== mutation.eventId);
       recomputeTeamScores();
@@ -2263,6 +2296,23 @@ export function applyLocalScoreboardMutation(
             mutation.participantName.trim().slice(0, 80) ||
             mutation.participantId.trim(),
         };
+      }
+      break;
+    }
+
+    case 'update_race_log_timestamp': {
+      const idx = base.racePositionLog.findIndex((e) => e.id === mutation.eventId);
+      if (idx >= 0) {
+        const parsedMs = Date.parse(mutation.timestamp);
+        if (Number.isFinite(parsedMs)) {
+          base.racePositionLog[idx] = {
+            ...base.racePositionLog[idx],
+            timestamp: new Date(parsedMs).toISOString(),
+          };
+          base.racePositionLog.sort(
+            (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+          );
+        }
       }
       break;
     }

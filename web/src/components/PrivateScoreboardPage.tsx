@@ -41,6 +41,19 @@ function ordinalRank(pos: number): string {
   return `${pos}th`;
 }
 
+function toDatetimeLocalValue(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function shiftDatetimeLocalValue(localValue: string, deltaSeconds: number): string {
+  const d = new Date(localValue);
+  if (Number.isNaN(d.getTime())) return localValue;
+  return toDatetimeLocalValue(new Date(d.getTime() + deltaSeconds * 1000).toISOString());
+}
+
 export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps) {
   const [data, setData] = useState<PublicSessionShareResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -59,6 +72,27 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
   // Selected log entries for attribution / editing
   const [selectedPointId, setSelectedPointId] = useState<string | null>(null);
   const [selectedRaceLogId, setSelectedRaceLogId] = useState<string | null>(null);
+
+  // Scoring / Race log filters
+  const [filterPeriod, setFilterPeriod] = useState<string>('all');
+  const [filterTeam, setFilterTeam] = useState<'all' | ScoreboardTeamSide>('all');
+  const [filterParticipant, setFilterParticipant] = useState<string>('all');
+
+  // Confirmation modal before deleting a log entry
+  const [confirmDelete, setConfirmDelete] = useState<{
+    kind: 'point' | 'race';
+    eventId: string;
+    summary: string;
+  } | null>(null);
+
+  // Advanced popup to edit a logged entry's timestamp (and optionally period)
+  const [advancedEdit, setAdvancedEdit] = useState<{
+    kind: 'point' | 'race';
+    eventId: string;
+    summary: string;
+    timestampLocal: string;
+    period?: string;
+  } | null>(null);
 
   // Editable team names
   const [editingTeams, setEditingTeams] = useState(false);
@@ -342,6 +376,77 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
     [scoreboard.racePositionLog, selectedRaceLogId],
   );
 
+  // Distinct period options for log filtering (preset periods + any period present in pointLog)
+  const periodFilterOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const p of preset.periods) {
+      if (p && !seen.has(p)) {
+        seen.add(p);
+        out.push(p);
+      }
+    }
+    for (const ev of scoreboard.pointLog) {
+      if (ev.period && !seen.has(ev.period)) {
+        seen.add(ev.period);
+        out.push(ev.period);
+      }
+    }
+    return out;
+  }, [preset.periods, scoreboard.pointLog]);
+
+  // Distinct participant options for log filtering (session participants + any ID in logs)
+  const participantFilterOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const p of participantList) {
+      map.set(p.userId, p.name);
+    }
+    for (const ev of scoreboard.pointLog) {
+      for (const uid of ev.participantIds ?? []) {
+        if (!map.has(uid)) map.set(uid, participantNames[uid] ?? uid);
+      }
+    }
+    for (const ev of scoreboard.racePositionLog) {
+      if (ev.participantId && !map.has(ev.participantId)) {
+        map.set(ev.participantId, ev.participantName || ev.participantId);
+      }
+      if (ev.overtakenParticipantId && !map.has(ev.overtakenParticipantId)) {
+        map.set(
+          ev.overtakenParticipantId,
+          ev.overtakenParticipantName || ev.overtakenParticipantId,
+        );
+      }
+    }
+    return Array.from(map.entries())
+      .map(([userId, name]) => ({ userId, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }, [participantList, participantNames, scoreboard.pointLog, scoreboard.racePositionLog]);
+
+  const hasActiveLogFilter =
+    filterPeriod !== 'all' || filterTeam !== 'all' || filterParticipant !== 'all';
+
+  const filteredPointLog = useMemo(() => {
+    return scoreboard.pointLog.filter((ev) => {
+      if (filterPeriod !== 'all' && ev.period !== filterPeriod) return false;
+      if (filterTeam !== 'all' && ev.team !== filterTeam) return false;
+      if (filterParticipant === 'unassigned') {
+        if ((ev.participantIds ?? []).length > 0) return false;
+      } else if (filterParticipant !== 'all') {
+        if (!(ev.participantIds ?? []).includes(filterParticipant)) return false;
+      }
+      return true;
+    });
+  }, [scoreboard.pointLog, filterPeriod, filterTeam, filterParticipant]);
+
+  const filteredRacePositionLog = useMemo(() => {
+    if (filterParticipant === 'all') return scoreboard.racePositionLog;
+    return scoreboard.racePositionLog.filter(
+      (ev) =>
+        ev.participantId === filterParticipant ||
+        ev.overtakenParticipantId === filterParticipant,
+    );
+  }, [scoreboard.racePositionLog, filterParticipant]);
+
   const applyMutation = useCallback(
     async (
       mutation: ScoreboardMutationRequest,
@@ -447,6 +552,47 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
   const handleRemovePoint = (eventId: string) => {
     if (selectedPointId === eventId) setSelectedPointId(null);
     void applyMutation({ action: 'remove_point', eventId });
+  };
+
+  const handleConfirmDelete = () => {
+    if (!confirmDelete) return;
+    const target = confirmDelete;
+    setConfirmDelete(null);
+    if (target.kind === 'point') {
+      handleRemovePoint(target.eventId);
+    } else {
+      if (selectedRaceLogId === target.eventId) setSelectedRaceLogId(null);
+      void applyMutation({
+        action: 'remove_race_log',
+        eventId: target.eventId,
+      });
+    }
+  };
+
+  const handleSaveAdvancedEdit = () => {
+    if (!advancedEdit) return;
+    const parsed = new Date(advancedEdit.timestampLocal);
+    if (Number.isNaN(parsed.getTime())) {
+      setActionError('Please enter a valid date and time.');
+      return;
+    }
+    const iso = parsed.toISOString();
+    const target = advancedEdit;
+    setAdvancedEdit(null);
+    if (target.kind === 'point') {
+      void applyMutation({
+        action: 'update_point_timestamp',
+        eventId: target.eventId,
+        timestamp: iso,
+        period: target.period,
+      });
+    } else {
+      void applyMutation({
+        action: 'update_race_log_timestamp',
+        eventId: target.eventId,
+        timestamp: iso,
+      });
+    }
   };
 
   const handleMoveRacer = (fromIdx: number, toIdx: number) => {
@@ -724,13 +870,31 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                       {ordinalRank(selectedRaceLog.toPosition)} • Select racer to reassign:
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    className="btn-secondary btn-compact"
-                    onClick={() => setSelectedRaceLogId(null)}
-                  >
-                    Done
-                  </button>
+                  <div className="attribution-header-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary btn-compact"
+                      disabled={busy}
+                      title="Edit timestamp for this logged position change"
+                      onClick={() =>
+                        setAdvancedEdit({
+                          kind: 'race',
+                          eventId: selectedRaceLog.id,
+                          summary: `${selectedRaceLog.participantName} (${ordinalRank(selectedRaceLog.fromPosition)} → ${ordinalRank(selectedRaceLog.toPosition)})`,
+                          timestampLocal: toDatetimeLocalValue(selectedRaceLog.timestamp),
+                        })
+                      }
+                    >
+                      ⚙ Advanced
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-compact"
+                      onClick={() => setSelectedRaceLogId(null)}
+                    >
+                      Done
+                    </button>
+                  </div>
                 </div>
                 <div className="attribution-chips">
                   {participantList.map((p) => {
@@ -768,12 +932,44 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
           <aside className="scoreboard-log-card">
             <div className="scoreboard-section-header">
               <div>
-                <h3>📋 Position Change Log ({scoreboard.racePositionLog.length})</h3>
+                <h3>
+                  📋 Position Change Log (
+                  {filterParticipant !== 'all'
+                    ? `${filteredRacePositionLog.length} / ${scoreboard.racePositionLog.length}`
+                    : scoreboard.racePositionLog.length}
+                  )
+                </h3>
                 <span className="muted">
-                  Click an entry to reassign racer or remove it
+                  Click an entry to reassign racer, edit time, or remove it
                 </span>
               </div>
             </div>
+
+            {scoreboard.racePositionLog.length > 0 && (
+              <div className="scoreboard-log-filters">
+                <select
+                  aria-label="Filter race log by participant"
+                  value={filterParticipant}
+                  onChange={(e) => setFilterParticipant(e.target.value)}
+                >
+                  <option value="all">All Participants</option>
+                  {participantFilterOptions.map((p) => (
+                    <option key={p.userId} value={p.userId}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                {filterParticipant !== 'all' && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    onClick={() => setFilterParticipant('all')}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
 
             {scoreboard.racePositionLog.length === 0 ? (
               <div className="empty-feed-card">
@@ -781,9 +977,13 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                   No position changes recorded yet. Use ▲ / ▼ on the race order to log overtakes.
                 </p>
               </div>
+            ) : filteredRacePositionLog.length === 0 ? (
+              <div className="empty-feed-card">
+                <p className="muted">No position changes match the selected filter.</p>
+              </div>
             ) : (
               <div className="scoreboard-log-list">
-                {[...scoreboard.racePositionLog].reverse().map((ev) => {
+                {[...filteredRacePositionLog].reverse().map((ev) => {
                   const isSelected = selectedRaceLogId === ev.id;
                   const movedUp = ev.toPosition < ev.fromPosition;
                   return (
@@ -811,10 +1011,10 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                           disabled={busy}
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (selectedRaceLogId === ev.id) setSelectedRaceLogId(null);
-                            void applyMutation({
-                              action: 'remove_race_log',
+                            setConfirmDelete({
+                              kind: 'race',
                               eventId: ev.id,
+                              summary: `${ev.participantName} (${ordinalRank(ev.fromPosition)} → ${ordinalRank(ev.toPosition)}) @ ${new Date(ev.timestamp).toLocaleTimeString()}`,
                             });
                           }}
                         >
@@ -962,7 +1162,8 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                         {selectedPoint.team === 'home'
                           ? scoreboard.homeTeamName
                           : scoreboard.awayTeamName}{' '}
-                        +{selectedPoint.points} ({selectedPoint.label}) @{' '}
+                        +{selectedPoint.points} ({selectedPoint.label})
+                        {selectedPoint.period ? ` • ${selectedPoint.period}` : ''} @{' '}
                         {new Date(selectedPoint.timestamp).toLocaleTimeString()}
                       </strong>
                       <div className="muted">
@@ -971,6 +1172,27 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                       </div>
                     </div>
                     <div className="attribution-header-actions">
+                      <button
+                        type="button"
+                        className="btn-secondary btn-compact"
+                        disabled={busy}
+                        title="Edit timestamp and period for this logged point"
+                        onClick={() => {
+                          const teamName =
+                            selectedPoint.team === 'home'
+                              ? scoreboard.homeTeamName
+                              : scoreboard.awayTeamName;
+                          setAdvancedEdit({
+                            kind: 'point',
+                            eventId: selectedPoint.id,
+                            summary: `${teamName} +${selectedPoint.points} (${selectedPoint.label})`,
+                            timestampLocal: toDatetimeLocalValue(selectedPoint.timestamp),
+                            period: selectedPoint.period || scoreboard.period,
+                          });
+                        }}
+                      >
+                        ⚙ Advanced
+                      </button>
                       <button
                         type="button"
                         className="btn-secondary btn-compact"
@@ -1072,12 +1294,72 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
           <aside className="scoreboard-log-card">
             <div className="scoreboard-section-header">
               <div>
-                <h3>📋 Scoring Log ({scoreboard.pointLog.length})</h3>
+                <h3>
+                  📋 Scoring Log (
+                  {hasActiveLogFilter
+                    ? `${filteredPointLog.length} / ${scoreboard.pointLog.length}`
+                    : scoreboard.pointLog.length}
+                  )
+                </h3>
                 <span className="muted">
-                  Select a point to assign scorer/assists, reset players, or remove
+                  Select a point to assign scorer/assists, edit time, or remove
                 </span>
               </div>
             </div>
+
+            {scoreboard.pointLog.length > 0 && (
+              <div className="scoreboard-log-filters">
+                <select
+                  aria-label="Filter log by period"
+                  value={filterPeriod}
+                  onChange={(e) => setFilterPeriod(e.target.value)}
+                >
+                  <option value="all">All Periods</option>
+                  {periodFilterOptions.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label="Filter log by team"
+                  value={filterTeam}
+                  onChange={(e) =>
+                    setFilterTeam(e.target.value as 'all' | ScoreboardTeamSide)
+                  }
+                >
+                  <option value="all">All Teams</option>
+                  <option value="home">{scoreboard.homeTeamName} (Home)</option>
+                  <option value="away">{scoreboard.awayTeamName} (Away)</option>
+                </select>
+                <select
+                  aria-label="Filter log by participant"
+                  value={filterParticipant}
+                  onChange={(e) => setFilterParticipant(e.target.value)}
+                >
+                  <option value="all">All Participants</option>
+                  <option value="unassigned">Unassigned</option>
+                  {participantFilterOptions.map((p) => (
+                    <option key={p.userId} value={p.userId}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+                {hasActiveLogFilter && (
+                  <button
+                    type="button"
+                    className="btn-secondary btn-compact"
+                    onClick={() => {
+                      setFilterPeriod('all');
+                      setFilterTeam('all');
+                      setFilterParticipant('all');
+                    }}
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+            )}
 
             {scoreboard.pointLog.length === 0 ? (
               <div className="empty-feed-card">
@@ -1085,9 +1367,13 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                   No points scored yet. Use the Home or Away buttons to log a score.
                 </p>
               </div>
+            ) : filteredPointLog.length === 0 ? (
+              <div className="empty-feed-card">
+                <p className="muted">No points match the selected filters.</p>
+              </div>
             ) : (
               <div className="scoreboard-log-list">
-                {[...scoreboard.pointLog].reverse().map((ev) => {
+                {[...filteredPointLog].reverse().map((ev) => {
                   const isSelected = selectedPointId === ev.id;
                   const teamName =
                     ev.team === 'home'
@@ -1107,6 +1393,9 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                         <span className="scoreboard-log-time">
                           {new Date(ev.timestamp).toLocaleTimeString()}
                         </span>
+                        {ev.period && (
+                          <span className="scoreboard-log-period">{ev.period}</span>
+                        )}
                         <span className={`scoreboard-log-team side-${ev.team}`}>
                           {teamName} +{ev.points} ({ev.label})
                         </span>
@@ -1132,7 +1421,11 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
                             disabled={busy}
                             onClick={(e) => {
                               e.stopPropagation();
-                              handleRemovePoint(ev.id);
+                              setConfirmDelete({
+                                kind: 'point',
+                                eventId: ev.id,
+                                summary: `${teamName} +${ev.points} (${ev.label})${ev.period ? ` • ${ev.period}` : ''} @ ${new Date(ev.timestamp).toLocaleTimeString()}`,
+                              });
                             }}
                           >
                             ✕
@@ -1164,6 +1457,146 @@ export function PrivateScoreboardPage({ shareToken }: PrivateScoreboardPageProps
               </div>
             )}
           </aside>
+        </div>
+      )}
+
+      {/* Confirm Delete Log Entry Modal */}
+      {confirmDelete && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setConfirmDelete(null)}
+        >
+          <div
+            className="modal-card scoreboard-popup-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3>Confirm Delete</h3>
+            <p className="muted" style={{ marginTop: 6 }}>
+              {confirmDelete.kind === 'point'
+                ? 'Are you sure you want to remove this point entry? The scoreboard total will be adjusted.'
+                : 'Are you sure you want to remove this position change log entry?'}
+            </p>
+            <div className="scoreboard-popup-summary">{confirmDelete.summary}</div>
+            <div className="scoreboard-popup-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setConfirmDelete(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                disabled={busy}
+                onClick={handleConfirmDelete}
+              >
+                Delete Entry
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Advanced Edit Timestamp Popup */}
+      {advancedEdit && (
+        <div
+          className="modal-backdrop"
+          onClick={() => setAdvancedEdit(null)}
+        >
+          <div
+            className="modal-card scoreboard-popup-card"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3>⚙ Advanced: Edit Entry Timestamp</h3>
+            <p className="muted" style={{ marginTop: 4 }}>
+              Adjust when this event occurred (helpful for points that were missed in real time).
+            </p>
+            <div className="scoreboard-popup-summary">{advancedEdit.summary}</div>
+
+            <label className="scoreboard-popup-field">
+              <span>Timestamp</span>
+              <input
+                type="datetime-local"
+                step="1"
+                value={advancedEdit.timestampLocal}
+                onChange={(e) =>
+                  setAdvancedEdit((prev) =>
+                    prev ? { ...prev, timestampLocal: e.target.value } : prev,
+                  )
+                }
+              />
+            </label>
+
+            <div className="scoreboard-quick-offsets">
+              {[
+                { label: '-5m', sec: -300 },
+                { label: '-1m', sec: -60 },
+                { label: '-30s', sec: -30 },
+                { label: '+30s', sec: 30 },
+                { label: '+1m', sec: 60 },
+              ].map((off) => (
+                <button
+                  key={off.label}
+                  type="button"
+                  className="btn-secondary btn-compact"
+                  onClick={() =>
+                    setAdvancedEdit((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            timestampLocal: shiftDatetimeLocalValue(
+                              prev.timestampLocal,
+                              off.sec,
+                            ),
+                          }
+                        : prev,
+                    )
+                  }
+                >
+                  {off.label}
+                </button>
+              ))}
+            </div>
+
+            {advancedEdit.kind === 'point' && (
+              <label className="scoreboard-popup-field">
+                <span>Period</span>
+                <select
+                  value={advancedEdit.period ?? scoreboard.period}
+                  onChange={(e) =>
+                    setAdvancedEdit((prev) =>
+                      prev ? { ...prev, period: e.target.value } : prev,
+                    )
+                  }
+                >
+                  {periodFilterOptions.map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            <div className="scoreboard-popup-actions">
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setAdvancedEdit(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
+                disabled={busy}
+                onClick={handleSaveAdvancedEdit}
+              >
+                Save Timestamp
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

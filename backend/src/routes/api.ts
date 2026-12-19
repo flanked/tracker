@@ -1646,6 +1646,12 @@ export function registerApiRoutes(
       participantIds: z.array(z.string().min(1).max(128)).max(20),
     }),
     z.object({
+      action: z.literal('update_point_timestamp'),
+      eventId: z.string().min(1).max(128),
+      timestamp: z.string().min(1).max(64),
+      period: z.string().max(40).optional(),
+    }),
+    z.object({
       action: z.literal('remove_point'),
       eventId: z.string().min(1).max(128),
     }),
@@ -1674,6 +1680,11 @@ export function registerApiRoutes(
       eventId: z.string().min(1).max(128),
       participantId: z.string().min(1).max(128),
       participantName: z.string().min(1).max(80),
+    }),
+    z.object({
+      action: z.literal('update_race_log_timestamp'),
+      eventId: z.string().min(1).max(128),
+      timestamp: z.string().min(1).max(64),
     }),
     z.object({
       action: z.literal('reset_race_order'),

@@ -1414,6 +1414,29 @@ export class TrackingService {
         break;
       }
 
+      case 'update_point_timestamp': {
+        const idx = base.pointLog.findIndex((e) => e.id === mutation.eventId);
+        if (idx < 0) {
+          throw new Error('Point log entry not found.');
+        }
+        const parsedMs = Date.parse(mutation.timestamp);
+        if (!Number.isFinite(parsedMs)) {
+          throw new Error('Invalid timestamp.');
+        }
+        base.pointLog[idx] = {
+          ...base.pointLog[idx],
+          timestamp: new Date(parsedMs).toISOString(),
+          period:
+            typeof mutation.period === 'string' && mutation.period.trim()
+              ? mutation.period.trim().slice(0, 40)
+              : base.pointLog[idx].period,
+        };
+        base.pointLog.sort(
+          (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+        );
+        break;
+      }
+
       case 'remove_point': {
         const before = base.pointLog.length;
         base.pointLog = base.pointLog.filter((e) => e.id !== mutation.eventId);
@@ -1485,6 +1508,25 @@ export class TrackingService {
             mutation.participantName.trim().slice(0, 80) ||
             mutation.participantId.trim(),
         };
+        break;
+      }
+
+      case 'update_race_log_timestamp': {
+        const idx = base.racePositionLog.findIndex((e) => e.id === mutation.eventId);
+        if (idx < 0) {
+          throw new Error('Race position log entry not found.');
+        }
+        const parsedMs = Date.parse(mutation.timestamp);
+        if (!Number.isFinite(parsedMs)) {
+          throw new Error('Invalid timestamp.');
+        }
+        base.racePositionLog[idx] = {
+          ...base.racePositionLog[idx],
+          timestamp: new Date(parsedMs).toISOString(),
+        };
+        base.racePositionLog.sort(
+          (a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp),
+        );
         break;
       }
 
