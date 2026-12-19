@@ -221,6 +221,22 @@ function PortalApp() {
   locallyStoppedRef.current = locallyStoppedSessionIds;
   sessionsRef.current = sessions;
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [inviteLinkCopied, setInviteLinkCopied] = useState(false);
+  const inviteCopiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setInviteLinkCopied(false);
+    if (inviteCopiedTimerRef.current !== null) {
+      window.clearTimeout(inviteCopiedTimerRef.current);
+      inviteCopiedTimerRef.current = null;
+    }
+    return () => {
+      if (inviteCopiedTimerRef.current !== null) {
+        window.clearTimeout(inviteCopiedTimerRef.current);
+        inviteCopiedTimerRef.current = null;
+      }
+    };
+  }, [selectedId]);
 
   const toggleUserWidgetMinimized = useCallback(() => {
     setUserWidgetMinimized((prev) => {
@@ -2664,10 +2680,17 @@ function PortalApp() {
                       className="btn-secondary"
                       onClick={() => {
                         void navigator.clipboard.writeText(detail.session.inviteUrl!);
-                        setStatusMessage(`Copied invite link: ${detail.session.inviteUrl}`);
+                        setInviteLinkCopied(true);
+                        if (inviteCopiedTimerRef.current !== null) {
+                          window.clearTimeout(inviteCopiedTimerRef.current);
+                        }
+                        inviteCopiedTimerRef.current = window.setTimeout(() => {
+                          setInviteLinkCopied(false);
+                          inviteCopiedTimerRef.current = null;
+                        }, 3000);
                       }}
                     >
-                      Copy Invite Link
+                      {inviteLinkCopied ? 'Copied' : 'Copy Invite Link'}
                     </button>
                   )}
 
