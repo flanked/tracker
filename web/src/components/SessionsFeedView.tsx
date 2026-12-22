@@ -154,6 +154,9 @@ export function SessionsFeedView({
     return () => window.removeEventListener('click', onDocClick);
   }, [openMenuSessionId]);
 
+  const onSessionsLoadedRef = useRef(onSessionsLoaded);
+  onSessionsLoadedRef.current = onSessionsLoaded;
+
   const fetchFeedPage = useCallback(
     async (offset: number, append: boolean) => {
       const seq = ++requestSeqRef.current;
@@ -191,7 +194,7 @@ export function SessionsFeedView({
           }
           return merged;
         });
-        onSessionsLoaded?.(res.sessions);
+        onSessionsLoadedRef.current?.(res.sessions);
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         setFeedError(
@@ -204,7 +207,7 @@ export function SessionsFeedView({
         }
       }
     },
-    [token, scope, debouncedSearch, dateFilter, starredOnly, onSessionsLoaded],
+    [token, scope, debouncedSearch, dateFilter, starredOnly],
   );
 
   // Load page 0 whenever filters or refreshKey change

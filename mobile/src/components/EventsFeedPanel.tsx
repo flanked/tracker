@@ -137,6 +137,11 @@ export function EventsFeedPanel({
     return () => clearTimeout(timer);
   }, [searchInput]);
 
+  const onQuerySessionsRef = useRef(onQuerySessions);
+  onQuerySessionsRef.current = onQuerySessions;
+  const onSessionsLoadedRef = useRef(onSessionsLoaded);
+  onSessionsLoadedRef.current = onSessionsLoaded;
+
   const fetchFeedPage = useCallback(
     async (offset: number, append: boolean, isPullRefresh = false) => {
       const seq = ++requestSeqRef.current;
@@ -150,7 +155,7 @@ export function EventsFeedPanel({
       setFeedError(null);
 
       try {
-        const res = await onQuerySessions({
+        const res = await onQuerySessionsRef.current({
           scope: filterScope,
           search: debouncedSearch || undefined,
           starredOnly,
@@ -175,7 +180,7 @@ export function EventsFeedPanel({
           }
           return merged;
         });
-        onSessionsLoaded?.(res.sessions);
+        onSessionsLoadedRef.current?.(res.sessions);
       } catch (err) {
         if (seq !== requestSeqRef.current) return;
         setFeedError(
@@ -189,7 +194,7 @@ export function EventsFeedPanel({
         }
       }
     },
-    [onQuerySessions, filterScope, debouncedSearch, starredOnly, onSessionsLoaded],
+    [filterScope, debouncedSearch, starredOnly],
   );
 
   useEffect(() => {
